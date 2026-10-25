@@ -494,6 +494,12 @@ class Agent:
         if self.workspace is not None:
             self.tools.extend(self.workspace.tools())
         if profile is not None:
+            if (profile.confirm_plan and profile.ask is None
+                    and self.harness.approvals is None):
+                raise ConfigurationError(
+                    f"{name}: confirm_plan needs someone to confirm the plan — give "
+                    "the mode an `ask` handler, or the harness approvals=True so "
+                    "the plan can wait for a person")
             self.tools.extend(profile.tools(
                 self.workspace, durable=self.harness.approvals is not None))
         #: The conversation a chat or cowork agent carries from one run to the next.
@@ -1292,6 +1298,7 @@ class Agent:
                     # it ended the last turn with. Questions are counted per run.
                     carried = Notebook.load(held)
                     carried.questions = 0
+                    carried.plan_confirmed = False      # a new task, a new plan
                     carried.tracking = profile.sources and profile.verify_sources
                 if carried is not None and bool(carried.ledger) == bool(profile.sources):
                     # Taking the conversation over is taking the work over: the
@@ -2025,6 +2032,19 @@ class Agent:
                 # A sub-agent below was stopped. It is carried on from its own
                 # record — not started again — and may stop again.
                 return await self._continue_child(call, verdict, ctx)
+            entry = self.tools.get(call.name) if call.name in self.tools else None
+            answered = getattr(entry, "answered", None)
+            if (verdict is not None and verdict.kind == "question"
+                    and answered is not None and notebook is not None):
+                # A question a tool asked for itself — the plan put to the person.
+                said = (verdict.answer if verdict.status == "approved"
+                        else (verdict.note or "No") if verdict.status == "denied"
+                        else verdict.default)
+                self.harness.audit.record(self.name, "question", target=call.name,
+                                          decision=verdict.status, run_id=run_id,
+                                          approval=approval.id, by=verdict.by)
+                return ToolOutcome(call_id=call.id, name=call.name,
+                                   content=answered(said, notebook))
             if verdict is not None and verdict.kind == "question":
                 # Asked before the pause, answered (or not) since. Not asked again.
                 if verdict.status == "approved":
@@ -2093,6 +2113,16 @@ class Agent:
             except ToolNotFound as exc:
                 span.status = "error"
                 return ToolOutcome(call_id=call.id, name=call.name, content=str(exc),
+                                   is_error=True)
+
+            held = self.mode.holds(entry, ctx.state.get("notebook")) if self.mode else ""
+            if held:
+                # confirm_plan: nothing is done before the person says yes.
+                span.status = "error"
+                harness.audit.record(self.name, "tool_call", target=call.name,
+                                     decision="deny", run_id=run_id,
+                                     reason="plan not yet approved")
+                return ToolOutcome(call_id=call.id, name=call.name, content=held,
                                    is_error=True)
 
             if self.guardrails is not None:

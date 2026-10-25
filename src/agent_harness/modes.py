@@ -161,6 +161,8 @@ class Notebook:
         #: Keep what tools returned, so a recorded source can be checked against it.
         self.tracking = tracking
         self.questions = 0
+        #: The person said yes to the plan (`confirm_plan`). For this run only.
+        self.plan_confirmed = False
         #: Bumped on every change, so the loop knows when to report progress.
         self.revision = 0
 
@@ -254,7 +256,7 @@ class Notebook:
             "todos": [t.model_dump(mode="json") for t in self.todos],
             "sources": [s.model_dump(mode="json") for s in self.sources],
             "ledger": self.ledger, "tracking": self.tracking,
-            "questions": self.questions}
+            "questions": self.questions, "plan_confirmed": self.plan_confirmed}
         if evidence:
             held["evidence"] = list(self._evidence)
         return held
@@ -268,6 +270,7 @@ class Notebook:
                        tracking=bool(held.get("tracking")))
         notebook.todos = [Todo(**t) for t in held.get("todos") or []]
         notebook.questions = int(held.get("questions") or 0)
+        notebook.plan_confirmed = bool(held.get("plan_confirmed"))
         return notebook
 
     def progress(self) -> dict[str, Any]:
@@ -313,6 +316,9 @@ class Mode:
     ask_timeout: float | None = None
     #: The answer when none came in time. "" tells the agent to assume.
     ask_default: str = ""
+    #: The first todo list of a run is put to the person, and nothing but the
+    #: plan may be done until they say yes.
+    confirm_plan: bool = False
     documents: bool = False
     python: bool = False
     #: Files written in the workspace during a run come back as artefacts.
@@ -372,7 +378,7 @@ class Mode:
         a question with nobody here to answer can be stored and answered later."""
         built: list[Tool] = []
         if self.todos:
-            built.append(_todo_tool())
+            built.append(_todo_tool(self))
         if self.sources:
             built.append(_source_tool(self))
         if self.ask is not None or (durable and self.asks):
@@ -388,6 +394,15 @@ class Mode:
         return built
 
     # ---- has it finished? ----------------------------------------------------
+    def holds(self, tool: Tool, notebook: Notebook | None) -> str:
+        """Why `tool` may not run yet — "" when it may. With `confirm_plan`,
+        only the mode's own tools run before the person has said yes."""
+        if (not self.confirm_plan or notebook is None or notebook.plan_confirmed
+                or "mode" in tool.tags):
+            return ""
+        return ("Not yet: the person has not approved your plan. Write it with "
+                "`todo_write` — it is shown to them — and act once they say yes.")
+
     def unmet(self, output: str, notebook: Notebook | None) -> list[str]:
         """What this mode still requires of an answer. Empty means done."""
         if notebook is None:
@@ -464,8 +479,34 @@ def _notebook(ctx: ToolContext | None, tool: str) -> Notebook:
     return notebook
 
 
-def _todo_tool() -> Tool:
-    def todo_write(todos: list[dict[str, Any]], ctx: ToolContext | None = None) -> str:
+_YES = {"yes", "y", "ok", "okay", "approve", "approved", "go", "go ahead", "sure",
+        "lgtm", "looks good", "confirm", "confirmed", "proceed"}
+
+
+def plan_answer(answer: str, notebook: Notebook) -> str:
+    """What the agent is told once the person has answered about its plan —
+    and, for a yes, the plan is confirmed."""
+    said = " ".join(str(answer or "").split()).strip().rstrip(".!").casefold()
+    if said in _YES:
+        notebook.plan_confirmed = True
+        notebook.revision += 1
+        return "The person approved this plan. Go ahead with it."
+    if not said:
+        return ("No answer came about the plan, so it is not approved. Do not act "
+                "on it: hand over saying the plan is waiting for a yes.")
+    return (f"The person did not approve the plan as it stands. They said: "
+            f"{answer.strip()}\nRevise the list with `todo_write` — it will be "
+            "shown to them again — and do nothing else until they approve it.")
+
+
+def _plan_question(notebook: Notebook) -> str:
+    listing = "\n".join(t.line() for t in notebook.todos)
+    return f"Here is my plan. Shall I go ahead?\n{listing}"
+
+
+def _todo_tool(mode: Mode | None = None) -> Tool:
+    async def todo_write(todos: list[dict[str, Any]],
+                         ctx: ToolContext | None = None) -> Any:
         notebook = _notebook(ctx, "todo_write")
         if len(todos) > _MAX_TODOS:
             raise ToolError(f"a todo list holds at most {_MAX_TODOS} items — group "
@@ -494,9 +535,23 @@ def _todo_tool() -> Tool:
             items.append(Todo(content=content, status=status, note=note))
         notebook.write_todos(items)
         listing = "\n".join(t.line() for t in notebook.todos)
-        return f"{notebook.todo_summary()}\n{listing}".strip()
+        written = f"{notebook.todo_summary()}\n{listing}".strip()
+        if mode is None or not mode.confirm_plan or notebook.plan_confirmed:
+            return written
+        # The plan is put to the person before anything else is done.
+        question = _plan_question(notebook)
+        if mode.ask is None:
+            if ctx is not None and ctx.state.get("pausable"):
+                return AskPending(question, ("Yes", "No"), True, mode.ask_default)
+            return (f"{written}\n\nThere is nobody to approve this plan right now, "
+                    "so it may not be acted on. Hand over saying it is waiting "
+                    "for a yes.")
+        answer = await _put(mode, question, ["Yes", "No"])
+        if answer is None:
+            answer = mode.ask_default
+        return f"{written}\n\n{plan_answer(answer or '', notebook)}"
 
-    return Tool(
+    tool = Tool(
         todo_write,
         name="todo_write",
         description=(
@@ -533,6 +588,9 @@ def _todo_tool() -> Tool:
         },
         tags=["builtin", "mode", LEAD],
     )
+    # A stored question about the plan, answered after a pause, is read here.
+    tool.answered = plan_answer  # type: ignore[attr-defined]
+    return tool
 
 
 def _source_tool(mode: Mode) -> Tool:
@@ -817,7 +875,7 @@ def cowork(depth: str | None = None, *, ask: Asker | None = None,
            documents: bool = True, python: bool = False,
            helpers: int | None = None, max_steps: int | None = None,
            max_questions: int = 5, ask_timeout: float | None = None,
-           ask_default: str = "") -> Mode:
+           ask_default: str = "", confirm_plan: bool = False) -> Mode:
     """A task handed over and carried through: a plan, a workspace, files back.
 
     Args:
@@ -835,6 +893,10 @@ def cowork(depth: str | None = None, *, ask: Asker | None = None,
         max_questions: how many times it may ask in one run.
         ask_timeout: seconds to wait for an answer before going on without one.
         ask_default: the answer it goes on with then; "" means it assumes.
+        confirm_plan: put the first todo list of each run to the person, and do
+            nothing else until they say yes. Anything but yes is read to the
+            agent as what to change. Needs `ask`, or a harness that keeps
+            approvals.
     """
     level, tier = _depth(depth)
     table = {"fast": (25, 0), "balanced": (60, 3), "deep": (120, 8)}
@@ -846,7 +908,8 @@ def cowork(depth: str | None = None, *, ask: Asker | None = None,
         helpers=parallel if helpers is None else helpers,
         workspace=True, conversational=True, todos=True,
         ask=ask, asks=True, max_questions=max_questions, ask_timeout=ask_timeout,
-        ask_default=ask_default, documents=documents, python=python,
+        ask_default=ask_default, confirm_plan=confirm_plan,
+        documents=documents, python=python,
         collect_files=True,
         opening=("You are working alongside a person on a task they have handed "
                  "over. Carry it through to a finished result — do not hand back a "
@@ -870,6 +933,10 @@ def cowork(depth: str | None = None, *, ask: Asker | None = None,
             ("spawn_agent", "Parts that do not depend on each other can run side "
                             "by side: `spawn_agent` one specialist per part, in the "
                             "same turn, and check what each hands back."),
+            *((("", "Your first todo list is shown to the person for approval. "
+                    "Write it, then wait: do nothing else until they say yes, and "
+                    "if they ask for changes, write the list again."),)
+              if confirm_plan else ()),
             ("ask_user", "`ask_user` is for a decision that is the person's to "
                          "make and that changes what you do next. Do not ask for "
                          "what you can look up or reasonably assume."),

@@ -168,6 +168,13 @@ result.artifacts    # every file created or changed in the workspace, with its p
 - `todo_write` is the plan, and it is binding: the run may not finish while an
   item is pending or in progress. Dropping one means marking it `skipped` with a
   note saying why.
+- `modes.cowork(confirm_plan=True)` puts the first todo list of each run to
+  the person ("Here is my plan. Shall I go ahead?"). Until they say yes, every
+  tool but the plan's own is refused. Any other answer is given to the agent
+  as what to change, and the revised list is put to them again. It asks
+  through the `ask` handler; with none, on a harness that keeps approvals,
+  the plan waits in the store and `agent.answer(id, "yes")` starts the work.
+  No answer is not a yes, unless `ask_default="yes"`.
 - Without an `ask` handler, on a harness that keeps
   [approvals](#approvals-that-outlive-the-process), a question stops the run and
   is stored; `agent.answer(id, "Word")` carries it on later, from any process.

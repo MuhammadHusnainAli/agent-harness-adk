@@ -86,6 +86,16 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   the model was asked once per step.
 - `examples/25_workers.py`.
 
+**Cowork confirms its plan first — `modes.cowork(confirm_plan=True)`**
+- The first todo list of each run is put to the person through the `ask`
+  handler, or as a stored question when there is none (`agent.answer(id,
+  "yes")`). Until they say yes, only the mode's own tools run
+  (`Mode.holds`). Anything other than yes is read to the agent as what to
+  change, and the revised list is asked about again. No answer is not a yes
+  unless `ask_default` says so.
+- A `confirm_plan` agent with nobody to ask (no `ask`, no approvals) is a
+  `ConfigurationError`. `Notebook.plan_confirmed`.
+
 **Durable approvals everywhere**
 - A request made inside a sub-agent stops the whole tree. Each level's record
   holds the record of the level below (`ApprovalCall.kind == "agent"`,

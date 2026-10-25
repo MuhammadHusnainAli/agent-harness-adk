@@ -180,6 +180,13 @@ result.artifacts    # every file created or changed in the workspace, with its p
 - `todo_write` is the plan, and it is binding: the run may not finish while an
   item is pending or in progress. Dropping one means marking it `skipped` with a
   note saying why.
+- `modes.cowork(confirm_plan=True)` puts the first todo list of each run to
+  the person ("Here is my plan. Shall I go ahead?"). Until they say yes, every
+  tool but the plan's own is refused. Any other answer is given to the agent
+  as what to change, and the revised list is put to them again. It asks
+  through the `ask` handler; with none, on a harness that keeps approvals,
+  the plan waits in the store and `agent.answer(id, "yes")` starts the work.
+  No answer is not a yes, unless `ask_default="yes"`.
 - Without an `ask` handler, on a harness that keeps
   [approvals](#approvals-that-outlive-the-process), a question stops the run and
   is stored; `agent.answer(id, "Word")` carries it on later, from any process.
@@ -3077,6 +3084,16 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   the model was asked once per step.
 - `examples/25_workers.py`.
 
+**Cowork confirms its plan first — `modes.cowork(confirm_plan=True)`**
+- The first todo list of each run is put to the person through the `ask`
+  handler, or as a stored question when there is none (`agent.answer(id,
+  "yes")`). Until they say yes, only the mode's own tools run
+  (`Mode.holds`). Anything other than yes is read to the agent as what to
+  change, and the revised list is asked about again. No answer is not a yes
+  unless `ask_default` says so.
+- A `confirm_plan` agent with nobody to ask (no `ask`, no approvals) is a
+  `ConfigurationError`. `Notebook.plan_confirmed`.
+
 **Durable approvals everywhere**
 - A request made inside a sub-agent stops the whole tree. Each level's record
   holds the record of the level below (`ApprovalCall.kind == "agent"`,
@@ -4629,7 +4646,7 @@ Fields: instructions, description, model, mode, depth, tier, effort, temperature
 
 ### `Mode`  (class)
 A way of working, resolved at one depth. Build one with `chat()`, `research()` or `cowork()`; `dataclasses.replace` changes a single field.
-Methods: `artifacts(self, output: str, *, agent: str, workspace: Any = None, before: dict[str, tuple[int, int]] | None = None) -> list[Artifact]`, `close(self, output: str, notebook: Notebook | None) -> str`, `feedback(problems: Iterable[str]) -> str`, `prompt(self, tool_names: Iterable[str] = ()) -> str`, `tools(self, workspace: Any = None, *, durable: bool = False) -> list[Tool]`, `unmet(self, output: str, notebook: Notebook | None) -> list[str]`
+Methods: `artifacts(self, output: str, *, agent: str, workspace: Any = None, before: dict[str, tuple[int, int]] | None = None) -> list[Artifact]`, `close(self, output: str, notebook: Notebook | None) -> str`, `feedback(problems: Iterable[str]) -> str`, `holds(self, tool: Tool, notebook: Notebook | None) -> str`, `prompt(self, tool_names: Iterable[str] = ()) -> str`, `tools(self, workspace: Any = None, *, durable: bool = False) -> list[Tool]`, `unmet(self, output: str, notebook: Notebook | None) -> list[str]`
 Properties: keeps_notebook
 
 ### `modes`  (module)
