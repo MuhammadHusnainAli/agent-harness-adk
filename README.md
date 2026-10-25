@@ -1896,6 +1896,47 @@ The parent gets that as the sub-agent's result and carries on. `result.stop_reas
 is `"budget"` and `result.budget_exceeded` names the axis. Pass
 `Budget(..., on_exceed="raise")` if you would rather it were an error.
 
+### Limits every replica shares
+
+By default each process keeps its own rate limit, spend and circuit breakers.
+Ten replicas then allow ten times the requests per minute and ten times the
+budget, and each one discovers a dead provider for itself. `shared=` keeps all
+three in one store:
+
+```python
+harness = Harness(
+    shared="redis://cache:6379/0",            # or "postgresql://…", "sqlite:///…"
+    budget=Budget(max_usd=50), budget_period=86_400,     # $50 a day, all replicas
+    rate_limit=RateLimit(requests_per_minute=600, tokens_per_minute=400_000),
+)
+await harness.ledger.spent()      # {"usd": 12.4, "tokens": …, "calls": …, "in_flight": 3}
+```
+
+- **Requests and tokens per minute** use the same sliding window as the
+  in-process limiter, so the limit holds in any 60 seconds, not just on
+  average. `max_concurrent` is still per process.
+- **The budget** (`max_usd`, `max_tokens`) is one total. Before each model call
+  a hold is placed for what a call has cost on average so far. A call starts
+  only if spent + every hold in flight + its own stays inside the ceiling.
+  When nothing else is in flight, it may be the one call that crosses the
+  ceiling, as in a single process. So across any number of replicas the
+  ceiling is crossed by about one call, not one call per replica. A hold left
+  by a process that died lapses after 15 minutes. `budget_period` makes it a
+  total per period. `await harness.ledger.reset()` starts it again for
+  everyone. A run stopped by the shared budget says so: "The budget shared by
+  every process is exceeded".
+- **Circuit breakers** are kept per provider endpoint. Failures seen by any
+  replica count toward opening it. Once it is half open, one replica probes
+  the provider while the others wait, and that probe is a lease, so a replica
+  that dies mid-probe does not keep the circuit shut.
+
+`shared=True` keeps the limits in the database the sessions are in, on the same
+connections, for example `Harness.on("postgresql://…", shared=True)`. Any store
+with a compare-and-set works: `SharedState` is `read`, `write` (refused
+unless the version still matches) and `delete`. SQL (SQLite, PostgreSQL,
+MySQL) and Redis ship. `shared_scope=` prefixes every key, so two harnesses
+that must not share limits can still share one store.
+
 ## When a model cannot be reached
 
 ```python

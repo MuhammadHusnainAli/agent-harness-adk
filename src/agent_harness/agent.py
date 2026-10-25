@@ -72,6 +72,7 @@ from .types import (
     ToolOutcome,
     ToolResultBlock,
     ToolUseBlock,
+    Usage,
     attach,
     new_id,
 )
@@ -1786,8 +1787,8 @@ class Agent:
         refused: list[str] = []
         for attempt, model in enumerate(chain):
             request.model = model
-            provider = (self.provider if model == self.model
-                        else self._provider_for(model))
+            provider = harness.adopt(self.provider if model == self.model
+                                     else self._provider_for(model))
             last = attempt == len(chain) - 1
             # Fired per backend actually tried, so a handler sees where the data
             # is really going. A refusal moves on down the chain.
@@ -1805,9 +1806,16 @@ class Agent:
                         + "; ".join(refused), tool=model, reason=egress.reason)
                 continue
             sent = egress.replacement if egress.replaced else request
+            # Shared by every replica: a hold on the budget before the call, and
+            # what it really cost after it.
+            ledger = harness.ledger
+            ticket = await ledger.admit() if ledger is not None else None
+            cost: Usage | None = None
             try:
                 async for event in self._one_call(sent, provider, step,
                                                   token_stream):
+                    if event.type == "step_end" and "response" in event.data:
+                        cost = event.data["response"].usage
                     yield event
                 return
             except (ProviderError, OSError) as exc:
@@ -1819,6 +1827,9 @@ class Agent:
                 harness.audit.record(self.name, "model_fallback", target=model,
                                      decision="retry", to=chain[attempt + 1],
                                      reason=str(exc)[:200])
+            finally:
+                if ticket is not None:
+                    await asyncio.shield(ledger.settle(ticket, cost))
 
     def _provider_for(self, model: str) -> Any:
         """The provider for a fallback model, cached per agent."""
@@ -1866,7 +1877,7 @@ class Agent:
 
             harness.health.record(request.model,
                                   (time.perf_counter() - started) * 1000, kind="model")
-            harness.rate.record(response.usage)
+            await harness.rate.arecord(response.usage)
             span.set(tokens=response.usage.total_tokens,
                      cost_usd=response.usage.cost_usd,
                      stop_reason=response.stop_reason)
@@ -2649,7 +2660,9 @@ class Agent:
         spent = (f"{exc.spent:,.0f}" if exc.spent >= 1 else f"{exc.spent}")
         limit = (f"{exc.limit:,.0f}" if exc.limit >= 1 else f"{exc.limit}")
         axis = (exc.kind or "budget").replace("_", " ")
-        return (f"\n\n[The budget for this agent is exceeded — {axis} "
+        whose = ("shared by every process" if getattr(exc, "shared", False)
+                 else "for this agent")
+        return (f"\n\n[The budget {whose} is exceeded — {axis} "
                 f"{spent} of {limit}. The answer above is what it completed "
                 f"before stopping.]")
 

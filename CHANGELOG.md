@@ -34,6 +34,34 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   questions are counted per turn.
 - `Notebook.dump(evidence=)` and `Notebook.load()`. Approvals now use them too.
 
+**Limits shared across processes — `Harness(shared=…)`**
+- `SharedState`: small versioned JSON documents behind a compare-and-set
+  (`read`, `write(expect=)`, `delete`, `update`). `MemorySharedState`,
+  `SQLSharedState` (SQLite, PostgreSQL, MySQL) and `RedisSharedState` (a Lua
+  compare-and-set). `shared_state(url | session store | memory backend)`.
+- `Harness(shared=url | SharedState | True)`. `True` keeps the limits in the
+  sessions' database, on the same connections. Also `budget_period=` and
+  `shared_scope=`.
+- The rate limiter keeps its sliding window (requests and tokens per minute)
+  in the shared store: `RateGuard(state=)`, `SharedWindow`, `arecord`.
+- `harness.ledger` (`SharedBudget`): one `max_usd` / `max_tokens` total for
+  every process. A hold sized at the average call cost is placed before each
+  model call, so the ceiling is crossed by about one call however many
+  replicas there are. `spent()`, `reset()`, a budget per period, and holds
+  that lapse. `BudgetExceeded.shared`.
+- `harness.adopt(provider)` gives a provider a `SharedCircuitBreaker` for its
+  endpoint: failures count across processes, and the half-open probe is a
+  lease held by one process. `CircuitBreaker` gains async `aallow`,
+  `arecord` and `arelease`, which the provider now calls.
+- Verified with three processes over SQLite (in the test suite), and over real
+  Redis 7 and PostgreSQL 17: a $0.30 budget at $0.01 a call made exactly 30
+  calls, and a 4-per-window limit never let a fifth through.
+
+### Fixed
+- SQLite: several processes opening a new database file at once could fail
+  with "database is locked" while switching to WAL. The switch is now retried
+  for up to the connection's timeout.
+
 ## [0.2.0] — 2026-10-05
 
 ### Added

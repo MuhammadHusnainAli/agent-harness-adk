@@ -537,7 +537,7 @@ class Provider(ABC):
         stats = self.stats
         circuit: CircuitBreaker | None = getattr(self, "circuit", None)
         stats.calls += 1
-        if circuit is not None and not circuit.allow():
+        if circuit is not None and not await circuit.aallow():
             stats.circuit_rejections += 1
             stats.failed += 1
             wait = circuit.retry_in()
@@ -597,7 +597,7 @@ class Provider(ABC):
                         stats.last_request_id = rid
                     if resp.status_code < 300:
                         if stream:
-                            self._settle(ok=True)
+                            await self._settle(ok=True)
                             settled = True
                             return resp, release
                         try:
@@ -609,7 +609,7 @@ class Provider(ABC):
                                 status=resp.status_code, request_id=rid)
                         else:
                             release()
-                            self._settle(ok=True)
+                            await self._settle(ok=True)
                             settled = True
                             return data
                     else:
@@ -640,7 +640,7 @@ class Provider(ABC):
                     stats.last_error = f"{type(error).__name__}: {error}"
                     error._final = True  # type: ignore[attr-defined]
                     # A 4xx still proves the provider is up; only the request was bad.
-                    self._settle(ok=False,
+                    await self._settle(ok=False,
                                  healthy=not error.retryable and error.status is not None)
                     settled = True
                     raise error
@@ -654,9 +654,12 @@ class Provider(ABC):
                 await self._pause(delay)
         finally:
             if not settled and circuit is not None:
-                circuit._probing = False             # cancelled mid-probe: free the slot
+                try:
+                    await circuit.arelease()         # cancelled mid-probe: free the slot
+                except Exception:  # noqa: S110 - a probe lease lapses by itself
+                    pass
 
-    def _settle(self, *, ok: bool, healthy: bool | None = None) -> None:
+    async def _settle(self, *, ok: bool, healthy: bool | None = None) -> None:
         stats = self.stats
         if ok:
             stats.succeeded += 1
@@ -664,10 +667,7 @@ class Provider(ABC):
             stats.failed += 1
         circuit: CircuitBreaker | None = getattr(self, "circuit", None)
         if circuit is not None:
-            if ok if healthy is None else healthy:
-                circuit.record_success()
-            else:
-                circuit.record_failure()
+            await circuit.arecord(ok if healthy is None else healthy)
 
     def _next_delay(self, error: ProviderError, attempt: int, elapsed: float,
                     policy: RetryPolicy) -> float | None:

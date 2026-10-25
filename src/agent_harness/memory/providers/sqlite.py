@@ -8,7 +8,9 @@ you need anything bigger.
 from __future__ import annotations
 
 import asyncio
+import random
 import sqlite3
+import time
 from pathlib import Path
 from typing import Any, ClassVar
 
@@ -45,9 +47,25 @@ class SQLiteMemory(SQLMemoryStore):
             # WAL lets readers and a writer work at once; NORMAL is the usual
             # durability/throughput trade for an append-heavy workload.
             if self.path != ":memory:":
-                self._conn.execute("PRAGMA journal_mode=WAL")
+                self._wal(self._conn)
             self._conn.execute("PRAGMA synchronous=NORMAL")
         return self._conn
+
+    def _wal(self, conn: sqlite3.Connection) -> None:
+        """Switch to WAL. Several processes opening a new file at once race
+        for it, and SQLite answers the loser "locked" at once rather than
+        waiting out the busy timeout — so wait here instead."""
+        deadline = time.monotonic() + self.timeout
+        while True:
+            try:
+                conn.execute("PRAGMA journal_mode=WAL")
+                return
+            except sqlite3.OperationalError as exc:
+                if "locked" not in str(exc) or time.monotonic() > deadline:
+                    conn.close()
+                    self._conn = None
+                    raise
+                time.sleep(random.uniform(0.005, 0.03))
 
     def _run(self, sql: str, params: tuple[Any, ...], fetch: bool) -> list[dict]:
         conn = self._connect()

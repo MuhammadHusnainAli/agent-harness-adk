@@ -116,11 +116,13 @@ class BudgetExceeded(HarnessError):
     """A spend ceiling, token cap, step cap or deadline was hit."""
 
     def __init__(self, message: str, *, kind: str = "", limit: float = 0.0,
-                 spent: float = 0.0) -> None:
+                 spent: float = 0.0, shared: bool = False) -> None:
         super().__init__(message)
         self.kind = kind
         self.limit = limit
         self.spent = spent
+        #: The ceiling is the one every process shares (`Harness(shared=…)`).
+        self.shared = shared
 
 
 class GuardrailTripped(HarnessError):

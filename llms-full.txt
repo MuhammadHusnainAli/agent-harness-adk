@@ -1908,6 +1908,47 @@ The parent gets that as the sub-agent's result and carries on. `result.stop_reas
 is `"budget"` and `result.budget_exceeded` names the axis. Pass
 `Budget(..., on_exceed="raise")` if you would rather it were an error.
 
+### Limits every replica shares
+
+By default each process keeps its own rate limit, spend and circuit breakers.
+Ten replicas then allow ten times the requests per minute and ten times the
+budget, and each one discovers a dead provider for itself. `shared=` keeps all
+three in one store:
+
+```python
+harness = Harness(
+    shared="redis://cache:6379/0",            # or "postgresql://…", "sqlite:///…"
+    budget=Budget(max_usd=50), budget_period=86_400,     # $50 a day, all replicas
+    rate_limit=RateLimit(requests_per_minute=600, tokens_per_minute=400_000),
+)
+await harness.ledger.spent()      # {"usd": 12.4, "tokens": …, "calls": …, "in_flight": 3}
+```
+
+- **Requests and tokens per minute** use the same sliding window as the
+  in-process limiter, so the limit holds in any 60 seconds, not just on
+  average. `max_concurrent` is still per process.
+- **The budget** (`max_usd`, `max_tokens`) is one total. Before each model call
+  a hold is placed for what a call has cost on average so far. A call starts
+  only if spent + every hold in flight + its own stays inside the ceiling.
+  When nothing else is in flight, it may be the one call that crosses the
+  ceiling, as in a single process. So across any number of replicas the
+  ceiling is crossed by about one call, not one call per replica. A hold left
+  by a process that died lapses after 15 minutes. `budget_period` makes it a
+  total per period. `await harness.ledger.reset()` starts it again for
+  everyone. A run stopped by the shared budget says so: "The budget shared by
+  every process is exceeded".
+- **Circuit breakers** are kept per provider endpoint. Failures seen by any
+  replica count toward opening it. Once it is half open, one replica probes
+  the provider while the others wait, and that probe is a lease, so a replica
+  that dies mid-probe does not keep the circuit shut.
+
+`shared=True` keeps the limits in the database the sessions are in, on the same
+connections, for example `Harness.on("postgresql://…", shared=True)`. Any store
+with a compare-and-set works: `SharedState` is `read`, `write` (refused
+unless the version still matches) and `delete`. SQL (SQLite, PostgreSQL,
+MySQL) and Redis ship. `shared_scope=` prefixes every key, so two harnesses
+that must not share limits can still share one store.
+
 ## When a model cannot be reached
 
 ```python
@@ -2879,6 +2920,34 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   What the run read is not stored, because the messages already hold it, and
   questions are counted per turn.
 - `Notebook.dump(evidence=)` and `Notebook.load()`. Approvals now use them too.
+
+**Limits shared across processes — `Harness(shared=…)`**
+- `SharedState`: small versioned JSON documents behind a compare-and-set
+  (`read`, `write(expect=)`, `delete`, `update`). `MemorySharedState`,
+  `SQLSharedState` (SQLite, PostgreSQL, MySQL) and `RedisSharedState` (a Lua
+  compare-and-set). `shared_state(url | session store | memory backend)`.
+- `Harness(shared=url | SharedState | True)`. `True` keeps the limits in the
+  sessions' database, on the same connections. Also `budget_period=` and
+  `shared_scope=`.
+- The rate limiter keeps its sliding window (requests and tokens per minute)
+  in the shared store: `RateGuard(state=)`, `SharedWindow`, `arecord`.
+- `harness.ledger` (`SharedBudget`): one `max_usd` / `max_tokens` total for
+  every process. A hold sized at the average call cost is placed before each
+  model call, so the ceiling is crossed by about one call however many
+  replicas there are. `spent()`, `reset()`, a budget per period, and holds
+  that lapse. `BudgetExceeded.shared`.
+- `harness.adopt(provider)` gives a provider a `SharedCircuitBreaker` for its
+  endpoint: failures count across processes, and the half-open probe is a
+  lease held by one process. `CircuitBreaker` gains async `aallow`,
+  `arecord` and `arelease`, which the provider now calls.
+- Verified with three processes over SQLite (in the test suite), and over real
+  Redis 7 and PostgreSQL 17: a $0.30 budget at $0.01 a call made exactly 30
+  calls, and a 4-per-window limit never let a fifth through.
+
+### Fixed
+- SQLite: several processes opening a new database file at once could fail
+  with "database is locked" while switching to WAL. The switch is now retried
+  for up to the connection's timeout.
 
 ## [0.2.0] — 2026-10-05
 
@@ -4356,8 +4425,8 @@ Properties: available_versions, content_guardrails, conversational, depth, facto
 
 ### `Harness`  (class)
 Shared runtime services. Everything has a working default.
-Methods: `aclose(self) -> None`, `local(root: str | Path = .harness, *, trace: bool = True, **kwargs: Any) -> Harness`, `on(url: str, **kwargs: Any) -> Harness`, `report(self) -> dict[str, Any]`, `reset_budget(self, budget: Budget | None = None) -> BudgetGuard`, `stop(self, reason: str = , *, mode: str = drain, requested_by: str = human) -> Any`, `testing(provider: Provider | None = None, **kwargs: Any) -> Harness`
-Properties: compiler, guard, rate, replayer
+Methods: `aclose(self) -> None`, `adopt(self, provider: Any) -> Any`, `local(root: str | Path = .harness, *, trace: bool = True, **kwargs: Any) -> Harness`, `on(url: str, **kwargs: Any) -> Harness`, `report(self) -> dict[str, Any]`, `reset_budget(self, budget: Budget | None = None) -> BudgetGuard`, `stop(self, reason: str = , *, mode: str = drain, requested_by: str = human) -> Any`, `testing(provider: Provider | None = None, **kwargs: Any) -> Harness`
+Properties: compiler, guard, ledger, rate, replayer
 
 ### `Orchestrator`  (class)
 Owns the goal, the plan, the budget and the answer.
@@ -4774,7 +4843,7 @@ Fields: requests_per_minute, tokens_per_minute, max_concurrent
 
 ### `RateGuard`  (class)
 A sliding-window throughput limiter that waits rather than failing.
-Methods: `acquire(self, estimated_tokens: int = 0) -> float`, `record(self, usage: Usage) -> None`, `stats(self) -> dict[str, float | int]`
+Methods: `acquire(self, estimated_tokens: int = 0) -> float`, `arecord(self, usage: Usage) -> None`, `record(self, usage: Usage) -> None`, `stats(self) -> dict[str, float | int]`
 Properties: active
 
 ### `PolicyGate`  (class)
@@ -5152,7 +5221,7 @@ An MCP server misbehaved.
 
 ## Also exported
 
-`Handoff`, `HandoffRecord`, `OpenAICompatibleProvider`, `OpenRouterProvider`, `GroqProvider`, `TogetherProvider`, `DeepSeekProvider`, `MistralProvider`, `XAIProvider`, `FireworksProvider`, `CerebrasProvider`, `OllamaProvider`, `LMStudioProvider`, `VLLMProvider`, `list_llm_providers`, `describe_llm_provider`, `check_llm_provider`, `ping_llm_provider`, `ProviderSpec`, `ProviderField`, `ProviderCheck`, `ParameterPlan`, `validate_parameters`, `RetryPolicy`, `RetryEvent`, `CircuitBreaker`, `MCPAgentServer`, `Governance`, `AgentIdentity`, `Approvals`, `Approval`, `ApprovalCall`, `ApprovalStore`, `MemoryApprovalStore`, `FileApprovalStore`, `SessionApprovalStore`, `ApprovalError`, `QuotaExceededError`, `AuthenticationError`, `InvalidRequestError`, `ModelNotFoundError`, `ContextWindowExceededError`, `ProviderTimeoutError`, `ProviderConnectionError`, `ProviderUnavailableError`, `WorkflowError`, `Workflow`, `WorkflowSpec`, `WorkflowResult`, `WorkflowEvent`, `StepResult`, `A2AServer`, `A2AClient`, `RemoteAgent`, `A2AError`, `OpenAPIToolkit`, `openapi_tools`, `WebSearch`, `make_search_tool`, `KnowledgeBase`, `vector_store`, `VectorRecord`, `VectorHit`, `VectorStoreError`, `ImageGenerator`, `image_tools`, `GeneratedImage`, `Browser`, `browser_tools`, `computer_tool`, `Computer`, `BrowserComputer`, `DesktopComputer`
+`Handoff`, `HandoffRecord`, `OpenAICompatibleProvider`, `OpenRouterProvider`, `GroqProvider`, `TogetherProvider`, `DeepSeekProvider`, `MistralProvider`, `XAIProvider`, `FireworksProvider`, `CerebrasProvider`, `OllamaProvider`, `LMStudioProvider`, `VLLMProvider`, `list_llm_providers`, `describe_llm_provider`, `check_llm_provider`, `ping_llm_provider`, `ProviderSpec`, `ProviderField`, `ProviderCheck`, `ParameterPlan`, `validate_parameters`, `RetryPolicy`, `RetryEvent`, `CircuitBreaker`, `MCPAgentServer`, `Governance`, `AgentIdentity`, `Approvals`, `Approval`, `ApprovalCall`, `ApprovalStore`, `MemoryApprovalStore`, `FileApprovalStore`, `SessionApprovalStore`, `ApprovalError`, `QuotaExceededError`, `AuthenticationError`, `InvalidRequestError`, `ModelNotFoundError`, `ContextWindowExceededError`, `ProviderTimeoutError`, `ProviderConnectionError`, `ProviderUnavailableError`, `WorkflowError`, `Workflow`, `WorkflowSpec`, `WorkflowResult`, `WorkflowEvent`, `StepResult`, `A2AServer`, `A2AClient`, `RemoteAgent`, `A2AError`, `OpenAPIToolkit`, `openapi_tools`, `WebSearch`, `make_search_tool`, `KnowledgeBase`, `vector_store`, `SharedState`, `MemorySharedState`, `SQLSharedState`, `RedisSharedState`, `SharedBudget`, `SharedWindow`, `SharedCircuitBreaker`, `shared_state`, `VectorRecord`, `VectorHit`, `VectorStoreError`, `ImageGenerator`, `image_tools`, `GeneratedImage`, `Browser`, `browser_tools`, `computer_tool`, `Computer`, `BrowserComputer`, `DesktopComputer`
 
 ---
 

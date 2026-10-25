@@ -271,7 +271,12 @@ _LAZY = {"MCPServer": "mcp", "MCPClient": "mcp", "MCPManager": "mcp",
          # A browser is started only by an agent that browses.
          "Browser": "browser", "browser_tools": "browser", "computer_tool": "browser",
          "Computer": "browser", "BrowserComputer": "browser",
-         "DesktopComputer": "browser"}
+         "DesktopComputer": "browser",
+         # Limits shared across processes load when a harness is given a store.
+         "SharedState": "runtime.shared", "MemorySharedState": "runtime.shared",
+         "SQLSharedState": "runtime.shared", "RedisSharedState": "runtime.shared",
+         "SharedBudget": "runtime.shared", "SharedWindow": "runtime.shared",
+         "SharedCircuitBreaker": "runtime.shared", "shared_state": "runtime.shared"}
 
 
 def __getattr__(name: str):
@@ -548,6 +553,14 @@ __all__ = [
     "make_search_tool",
     "KnowledgeBase",
     "vector_store",
+    "SharedState",
+    "MemorySharedState",
+    "SQLSharedState",
+    "RedisSharedState",
+    "SharedBudget",
+    "SharedWindow",
+    "SharedCircuitBreaker",
+    "shared_state",
     "VectorStore",
     "VectorRecord",
     "VectorHit",
