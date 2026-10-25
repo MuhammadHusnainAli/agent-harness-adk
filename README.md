@@ -2287,11 +2287,59 @@ agent-harness approvals answer apr_7d1e --text Word --by ada
 agent-harness approvals resume apr_9f2c --tools              # with the run's own options
 ```
 
-A run pauses only where it can be picked up: at the top of a conversation. A
-sub-agent, a workflow's tool step, a voice turn and an agent mid-handoff are
-still refused when nobody is there to ask, as before — and governance's
-`require_approval` rules still wait in the process that asked.
-`examples/23_approvals.py` plays the whole of it over a SQLite file.
+### However deep it is asked
+
+A request made three levels down stops the whole tree, and one resume carries
+the whole tree on:
+
+```python
+result = await lead.run("Order 4182 was charged twice.")   # lead → manager → clerk
+result.approval.describe()
+# 'lead → manager → clerk wants to run refund(order_id="4182", amount=40)'
+
+await harness.approvals.approve(result.approval.id, by="maria")   # any process
+result = await lead.resume_approval(result.approval.id)
+```
+
+The clerk's run stops with its record. The manager's `delegate` call waits on
+it, so the manager's run stops too, with the clerk's record inside its own.
+The lead's run stops the same way, and only the lead's record is stored.
+Resuming works downwards: each level finishes the step it stopped in by
+carrying on the run below from that run's record. So nothing that had
+finished runs again, and no level is asked again what to do. A specialist
+written at run time (`spawn_agent`) keeps its spec in the record, so a new
+process builds the same specialist again. `approval.leaves()` gives every
+decision with the agents above it, and `summary()["calls"]` gives each one's
+`path`.
+
+The same holds everywhere a run is driven for something else:
+
+- **Handoff chains.** A conversation handed to `billing` stops in billing and
+  is resumed from the agent first asked (`triage.resume_approval(id)`).
+  Billing carries on, may hand on again, and keeps the conversation for the
+  next turn.
+- **Workflows.** A tool step that asks first, or an agent step whose agent
+  stops, ends the run with `status == "paused"` and `result.approval`.
+  `workflow.resume_approval(id)` runs the workflow again from its inputs:
+  every step that had finished returns its recorded result and is not run
+  again, and the step that stopped picks up where it stopped. Steps inside
+  a `foreach` or a loop are told apart by pass.
+- **Orchestrator jobs.** A task whose worker stops waits. The tasks that do
+  not depend on it carry on, then the job stops and asks once for all of its
+  waiting tasks. `orchestrator.resume_approval(id)` carries each worker on and
+  finishes the job, without planning again or repeating finished tasks.
+- **Governance.** A `require_approval` rule with nobody in the process to ask
+  (no `approver` on the oversight desk) stops the run instead of waiting.
+  The stored call keeps the rule's quorum (`needs`: `approvers: 2` takes two
+  different people) and its rule against approving your own request. One no
+  declines it. On resume, governance checks who approved before the call
+  goes through.
+
+Without an approval store nothing changes: a sub-agent's request is refused,
+and governance waits in the process as before. A voice turn and an agent
+exposed with `as_tool()` still cannot pause, and neither can governance's
+approval of a model call (egress), which still waits in the process.
+`examples/23_approvals.py` plays the top-level case over a SQLite file.
 
 ## Runs that outlive their worker
 

@@ -2299,11 +2299,59 @@ agent-harness approvals answer apr_7d1e --text Word --by ada
 agent-harness approvals resume apr_9f2c --tools              # with the run's own options
 ```
 
-A run pauses only where it can be picked up: at the top of a conversation. A
-sub-agent, a workflow's tool step, a voice turn and an agent mid-handoff are
-still refused when nobody is there to ask, as before — and governance's
-`require_approval` rules still wait in the process that asked.
-`examples/23_approvals.py` plays the whole of it over a SQLite file.
+### However deep it is asked
+
+A request made three levels down stops the whole tree, and one resume carries
+the whole tree on:
+
+```python
+result = await lead.run("Order 4182 was charged twice.")   # lead → manager → clerk
+result.approval.describe()
+# 'lead → manager → clerk wants to run refund(order_id="4182", amount=40)'
+
+await harness.approvals.approve(result.approval.id, by="maria")   # any process
+result = await lead.resume_approval(result.approval.id)
+```
+
+The clerk's run stops with its record. The manager's `delegate` call waits on
+it, so the manager's run stops too, with the clerk's record inside its own.
+The lead's run stops the same way, and only the lead's record is stored.
+Resuming works downwards: each level finishes the step it stopped in by
+carrying on the run below from that run's record. So nothing that had
+finished runs again, and no level is asked again what to do. A specialist
+written at run time (`spawn_agent`) keeps its spec in the record, so a new
+process builds the same specialist again. `approval.leaves()` gives every
+decision with the agents above it, and `summary()["calls"]` gives each one's
+`path`.
+
+The same holds everywhere a run is driven for something else:
+
+- **Handoff chains.** A conversation handed to `billing` stops in billing and
+  is resumed from the agent first asked (`triage.resume_approval(id)`).
+  Billing carries on, may hand on again, and keeps the conversation for the
+  next turn.
+- **Workflows.** A tool step that asks first, or an agent step whose agent
+  stops, ends the run with `status == "paused"` and `result.approval`.
+  `workflow.resume_approval(id)` runs the workflow again from its inputs:
+  every step that had finished returns its recorded result and is not run
+  again, and the step that stopped picks up where it stopped. Steps inside
+  a `foreach` or a loop are told apart by pass.
+- **Orchestrator jobs.** A task whose worker stops waits. The tasks that do
+  not depend on it carry on, then the job stops and asks once for all of its
+  waiting tasks. `orchestrator.resume_approval(id)` carries each worker on and
+  finishes the job, without planning again or repeating finished tasks.
+- **Governance.** A `require_approval` rule with nobody in the process to ask
+  (no `approver` on the oversight desk) stops the run instead of waiting.
+  The stored call keeps the rule's quorum (`needs`: `approvers: 2` takes two
+  different people) and its rule against approving your own request. One no
+  declines it. On resume, governance checks who approved before the call
+  goes through.
+
+Without an approval store nothing changes: a sub-agent's request is refused,
+and governance waits in the process as before. A voice turn and an agent
+exposed with `as_tool()` still cannot pause, and neither can governance's
+approval of a model call (egress), which still waits in the process.
+`examples/23_approvals.py` plays the top-level case over a SQLite file.
 
 ## Runs that outlive their worker
 
@@ -3029,7 +3077,40 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   the model was asked once per step.
 - `examples/25_workers.py`.
 
+**Durable approvals everywhere**
+- A request made inside a sub-agent stops the whole tree. Each level's record
+  holds the record of the level below (`ApprovalCall.kind == "agent"`,
+  `child`). `resume_approval` on the top agent carries every level on from its
+  own record; nothing that finished runs again, and no level is asked again.
+  Run-time specialists keep their `spec` and are built again in a new process.
+- `Approval.leaves()` and per-call `path` in `summary()`. `describe()` names
+  the chain of agents. `Approval.origin` records what the pause belongs to.
+- Handoff chains pause where the conversation is. The approval is resumable
+  from the entry agent, which routes to the agent holding the conversation,
+  inside the handoff loop.
+- Workflows: tool and agent steps pause the run (`status == "paused"`,
+  `result.approval`). `Workflow.resume_approval(id)` replays the run from its
+  inputs; finished leaf steps (`agent`, `tool`, `set`, `wait`) return their
+  recorded results, and steps have a structural address, so passes of
+  `foreach` and loops are told apart.
+- Orchestrator: a task whose worker stops is `waiting`. The job runs what it
+  can, then stops with one approval for every waiting task.
+  `Orchestrator.resume_approval(id)` carries each on. `Task.spec` keeps the
+  worker's spec; `resume()` refuses a job that is waiting.
+- Governance `require_approval` on a tool pauses the run when the oversight
+  desk has nobody to ask. Calls carry `needs` (quorum), `votes`,
+  `self_approval` and `rules`; `approve` counts distinct people, and one no
+  declines. `HookContext.pause()`, and `pre_tool` receives `pausable` and
+  `approved_by`.
+- `Agent.call_tool(pausable=, approval=, call_id=)`.
+- `agent-harness approvals show` lists each decision with its path and quorum.
+
 ### Fixed
+- `FileSessionStore`: two processes that loaded the same version of a session
+  could both save over it. The version check and the write now happen under a
+  lock file every process respects (`runtime.session.exclusive`, which the file
+  approval store now shares). A test races eight processes and exactly one save
+  goes in.
 - SQLite: several processes opening a new database file at once could fail
   with "database is locked" while switching to WAL. The switch is now retried
   for up to the connection's timeout.
@@ -4505,7 +4586,7 @@ For answers to common questions about this code of conduct, see the FAQ at
 
 ### `Agent`  (class)
 One accountable agent: a model, a prompt, its tools, and its sub-agents.
-Methods: `add_handoff(self, entry: Any) -> Handoff`, `add_skill(self, skill: Skill | str) -> Skill`, `add_subagent(self, entry: Any) -> Agent`, `add_tool(self, item: Tool | Callable[..., Any]) -> Tool`, `answer(self, approval: Any, text: str, *, by: str | None = None, call: str | None = None, **kwargs: Any) -> RunResult`, `as_tool(self, name: str | None = None, description: str | None = None, *, cacheable: bool = False) -> Tool`, `call_tool(self, name: str, args: dict[str, Any] | None = None, *, run_id: str = , step: int = 0, guard: BudgetGuard | None = None, result: RunResult | None = None) -> ToolOutcome`, `close_session(self, summary: str | None = None) -> str`, `handoff_agent(self, name: str) -> Agent | None`, `new_session(self) -> None`, `produce(self, name: str, content: str, **kw: Any) -> Artifact`, `resume(self, session: str, *, sandbox_id: str | None = None) -> Session`, `resume_approval(self, approval: Any, **kwargs: Any) -> RunResult`, `run(self, task: str | Message, *, version: str | None = None, **kwargs: Any) -> RunResult`, `run_sync(self, task: str | Message, **kwargs: Any) -> RunResult`, `stream(self, task: str | Message, *, version: str | None = None, **kwargs: Any) -> AsyncIterator[StreamEvent]`, `stream_approval(self, approval: Any, **kwargs: Any) -> AsyncIterator[StreamEvent]`, `submit(self, task: str, *, session_id: str | None = None, **kwargs: Any) -> Any`, `use(self, version: str) -> Agent`, `version_spec(self, version: str | None = None) -> AgentVersion | None`
+Methods: `add_handoff(self, entry: Any) -> Handoff`, `add_skill(self, skill: Skill | str) -> Skill`, `add_subagent(self, entry: Any) -> Agent`, `add_tool(self, item: Tool | Callable[..., Any]) -> Tool`, `answer(self, approval: Any, text: str, *, by: str | None = None, call: str | None = None, **kwargs: Any) -> RunResult`, `as_tool(self, name: str | None = None, description: str | None = None, *, cacheable: bool = False) -> Tool`, `call_tool(self, name: str, args: dict[str, Any] | None = None, *, run_id: str = , step: int = 0, guard: BudgetGuard | None = None, result: RunResult | None = None, call_id: str | None = None, pausable: bool = False, approval: Any...)`, `close_session(self, summary: str | None = None) -> str`, `handoff_agent(self, name: str) -> Agent | None`, `new_session(self) -> None`, `produce(self, name: str, content: str, **kw: Any) -> Artifact`, `resume(self, session: str, *, sandbox_id: str | None = None) -> Session`, `resume_approval(self, approval: Any, **kwargs: Any) -> RunResult`, `run(self, task: str | Message, *, version: str | None = None, **kwargs: Any) -> RunResult`, `run_sync(self, task: str | Message, **kwargs: Any) -> RunResult`, `stream(self, task: str | Message, *, version: str | None = None, **kwargs: Any) -> AsyncIterator[StreamEvent]`, `stream_approval(self, approval: Any, **kwargs: Any) -> AsyncIterator[StreamEvent]`, `submit(self, task: str, *, session_id: str | None = None, **kwargs: Any) -> Any`, `use(self, version: str) -> Agent`, `version_spec(self, version: str | None = None) -> AgentVersion | None`
 Properties: available_versions, content_guardrails, conversational, depth, factory, handoffs, provider, runtime_agents_remaining, subagents, version
 
 ### `Harness`  (class)
@@ -4515,7 +4596,7 @@ Properties: compiler, guard, ledger, rate, replayer
 
 ### `Orchestrator`  (class)
 Owns the goal, the plan, the budget and the answer.
-Methods: `consolidate(self, plan: Plan, request: str) -> str`, `estimate(self, plan: Plan, *, tokens_per_task: int | None = None) -> float`, `execute(self, plan: Plan, request: str) -> Plan`, `job(self, job_id: str) -> dict[str, Any]`, `plan(self, request: str) -> Plan`, `report(self) -> dict[str, Any]`, `resume(self, job_id: str) -> RunResult`, `review(self, plan: Plan, deliverable: str, request: str) -> Review`, `run(self, request: str, *, plan: Plan | None = None, job_id: str | None = None, _resume: dict[str, Any] | None = None) -> RunResult`, `run_sync(self, request: str, **kw: Any) -> RunResult`, `staff(self, task: Task, *, available_tools: Iterable[str] = ()) -> Agent`
+Methods: `consolidate(self, plan: Plan, request: str) -> str`, `estimate(self, plan: Plan, *, tokens_per_task: int | None = None) -> float`, `execute(self, plan: Plan, request: str) -> Plan`, `job(self, job_id: str) -> dict[str, Any]`, `plan(self, request: str) -> Plan`, `report(self) -> dict[str, Any]`, `resume(self, job_id: str) -> RunResult`, `resume_approval(self, approval: Any) -> RunResult`, `review(self, plan: Plan, deliverable: str, request: str) -> Review`, `run(self, request: str, *, plan: Plan | None = None, job_id: str | None = None, _resume: dict[str, Any] | None = None) -> RunResult`, `run_sync(self, request: str, **kw: Any) -> RunResult`, `staff(self, task: Task, *, available_tools: Iterable[str] = ()) -> Agent`
 
 ### `Plan`  (class)
 A costed plan: the goal, how we will know it is done, and the task graph.
@@ -4525,7 +4606,7 @@ Fields: goal, definition_of_done, constraints, tasks, estimate_usd, parallelism,
 ### `Task`  (class)
 One unit of work a single sub-agent can finish alone.
 Properties: usable_output
-Fields: id, statement, depends_on, done_when, agent, reused, status, output, partial, error, cost_usd, attempts, checked, missing, replaces
+Fields: id, statement, depends_on, done_when, agent, reused, status, output, partial, error, cost_usd, attempts, checked, missing, replaces, paused, spec
 
 ### `Review`  (class)
 An independent critic's verdict against the definition of done.
@@ -4945,7 +5026,7 @@ Methods: `add(self, event: str, fn: Callable[[HookContext], Any]) -> Callable`, 
 
 ### `HookContext`  (class)
 What a handler is given, and how it answers back.
-Methods: `block(self, reason: str = blocked by hook) -> None`, `get(self, key: str, default: Any = None) -> Any`, `replace(self, value: Any) -> None`
+Methods: `block(self, reason: str = blocked by hook) -> None`, `get(self, key: str, default: Any = None) -> Any`, `pause(self, reason: str, **call: Any) -> None`, `replace(self, value: Any) -> None`
 
 ### `Guardrails`  (class)
 A rule set plus the size cap. Runs in microseconds; put it on every path.

@@ -43,7 +43,6 @@ from __future__ import annotations
 import asyncio
 import inspect
 import json
-import os
 import time
 from abc import ABC, abstractmethod
 from collections.abc import Callable
@@ -54,7 +53,7 @@ from pydantic import BaseModel, Field
 
 from ..errors import ApprovalError, ConfigurationError, SessionConflict
 from ..types import Message, Usage, new_id
-from .session import Session, SessionStore
+from .session import Session, SessionStore, exclusive
 
 __all__ = [
     "Approval",
@@ -72,7 +71,10 @@ ApprovalStatus = Literal["pending", "approved", "denied", "expired", "resuming",
 
 
 class ApprovalCall(BaseModel):
-    """One tool call — or one question — waiting for a person."""
+    """One tool call — or one question — waiting for a person. Or, as `kind
+    "agent"`, a sub-agent, a workflow step or an orchestrator task that is
+    itself stopped on one: its own record is `child`, and the calls a person
+    decides are the ones at the bottom."""
 
     #: The id the model gave the call. What `approve(..., call=…)` names.
     id: str
@@ -86,8 +88,9 @@ class ApprovalCall(BaseModel):
     note: str = ""
     decided: float | None = None
     #: "question" when the agent asked the person something (`ask_user`). It is
-    #: answered with `Approvals.answer`, not approved.
-    kind: Literal["tool", "question"] = "tool"
+    #: answered with `Approvals.answer`, not approved. "agent": a run below
+    #: this one stopped, and `child` is where.
+    kind: Literal["tool", "question", "agent"] = "tool"
     question: str = ""
     options: list[str] = Field(default_factory=list)
     #: May the answer be something other than one of the options?
@@ -95,8 +98,26 @@ class ApprovalCall(BaseModel):
     #: What the agent is told if nobody answers in time.
     default: str = ""
     answer: str = ""
+    #: The run below, for `kind == "agent"`.
+    child: Approval | None = None
+    #: How to build that run's agent again in a new process, when it was
+    #: written at run time (a `SubAgentSpec`, as data).
+    spec: dict[str, Any] | None = None
+    #: How many distinct people must say yes. One no is enough to decline.
+    needs: int = 1
+    votes: list[dict[str, Any]] = Field(default_factory=list)
+    #: May the person the run is for approve it? Governance rules say no.
+    self_approval: bool = True
+    #: The governance rules that asked for it, when they did.
+    rules: list[str] = Field(default_factory=list)
+
+    @property
+    def approved_by(self) -> list[str]:
+        return list(dict.fromkeys(v["by"] for v in self.votes if v.get("approve")))
 
     def describe(self) -> str:
+        if self.kind == "agent" and self.child is not None:
+            return self.child.describe()
         if self.kind == "question":
             offered = f" ({' / '.join(self.options)})" if self.options else ""
             return f"{self.question}{offered}"
@@ -153,15 +174,30 @@ class Approval(BaseModel):
     #: How the resumed run ended: its stop reason, the start of its answer, and
     #: the next approval's id if it stopped to ask again.
     outcome: dict[str, Any] = Field(default_factory=dict)
+    #: What it is a pause of, when not simply an agent's run: {"kind":
+    #: "workflow" | "orchestrator", …what that needs to carry on}. For a
+    #: conversation that was handed on, "entry" names the agent first asked.
+    origin: dict[str, Any] = Field(default_factory=dict)
     version: int = 0
+
+    def leaves(self, path: tuple[str, ...] = ()) -> list[tuple[tuple[str, ...], ApprovalCall]]:
+        """Every call a person decides, however deep, with the agents above it."""
+        here = (*path, self.agent)
+        out: list[tuple[tuple[str, ...], ApprovalCall]] = []
+        for call in self.calls:
+            if call.kind == "agent" and call.child is not None:
+                out.extend(call.child.leaves(here))
+            else:
+                out.append((here, call))
+        return out
 
     @property
     def waiting(self) -> list[ApprovalCall]:
-        return [c for c in self.calls if c.status == "pending"]
+        return [c for _, c in self.leaves() if c.status == "pending"]
 
     @property
     def questions(self) -> list[ApprovalCall]:
-        return [c for c in self.calls if c.kind == "question"]
+        return [c for _, c in self.leaves() if c.kind == "question"]
 
     @property
     def expired(self) -> bool:
@@ -175,12 +211,19 @@ class Approval(BaseModel):
                      or self.tenant_id == tenant_id))
 
     def describe(self) -> str:
-        """One line for a person deciding: who wants to do what."""
-        tools = "; ".join(c.describe() for c in self.calls if c.kind == "tool")
-        asks = "; ".join(c.describe() for c in self.questions)
-        parts = ([f"wants to run {tools}"] if tools else []) + (
-            [f"asks: {asks}"] if asks else [])
-        return f"{self.agent} {' and '.join(parts)}"
+        """One line for a person deciding: who wants to do what — and, for a
+        run several levels down, the agents it is under."""
+        groups: dict[tuple[str, ...], list[ApprovalCall]] = {}
+        for path, call in self.leaves():
+            groups.setdefault(path, []).append(call)
+        lines = []
+        for path, calls in groups.items():
+            tools = "; ".join(c.describe() for c in calls if c.kind == "tool")
+            asks = "; ".join(c.describe() for c in calls if c.kind == "question")
+            parts = ([f"wants to run {tools}"] if tools else []) + (
+                [f"asks: {asks}"] if asks else [])
+            lines.append(f"{' → '.join(path)} {' and '.join(parts)}")
+        return "; ".join(lines)
 
     def summary(self) -> dict[str, Any]:
         """Everything but the conversation — what a list of approvals shows."""
@@ -189,15 +232,22 @@ class Approval(BaseModel):
             "agent": self.agent, "run_id": self.run_id, "session_id": self.session_id,
             "user_id": self.user_id, "tenant_id": self.tenant_id, "task": self.task[:200],
             "step": self.step, "created": self.created, "expires": self.expires,
-            "calls": [c.model_dump(mode="json") for c in self.calls],
+            "calls": [{**c.model_dump(mode="json", exclude={"child"}),
+                       "path": list(path)} for path, c in self.leaves()],
+            "origin": {k: v for k, v in self.origin.items()
+                       if k in ("kind", "entry", "job_id", "workflow")},
             "outcome": self.outcome}
 
     def _settle(self) -> None:
         """The request's status, from its calls'."""
         if self.status != "pending" or self.waiting:
             return
-        self.status = ("approved" if any(c.status == "approved" for c in self.calls)
-                       else "denied")
+        self.status = ("approved" if any(c.status == "approved"
+                                         for _, c in self.leaves()) else "denied")
+
+
+# A call may hold the record of the run below it.
+ApprovalCall.model_rebuild()
 
 
 # ----------------------------------------------------------------------
@@ -318,39 +368,21 @@ class FileApprovalStore(ApprovalStore):
 
     def _write(self, approval: Approval, expect: int | None) -> bool:
         path = self._path(approval.id)
-        # Check-then-write has to be one step for every process that shares
-        # this directory, not only for this one: two workers resuming the same
-        # approval are two processes. A lock file is the one thing a filesystem
-        # will give to exactly one of them.
-        lock = path.with_suffix(".lock")
-        deadline = time.monotonic() + 10
-        while True:
-            try:
-                os.close(os.open(lock, os.O_CREAT | os.O_EXCL | os.O_WRONLY))
-                break
-            except FileExistsError:
-                try:
-                    if time.time() - lock.stat().st_mtime > 30:
-                        lock.unlink(missing_ok=True)     # its holder died mid-write
-                        continue
-                except OSError:
-                    continue
-                if time.monotonic() > deadline:
-                    return False
-                time.sleep(0.005)
-        try:
-            held = self._read(path)
+        # Two workers resuming the same approval are two processes: the check
+        # and the write are one step for every process sharing this directory.
+        with exclusive(path) as held:
+            if not held:
+                return False
+            found = self._read(path)
             if expect is None:
-                if held is not None:
+                if found is not None:
                     return False
-            elif held is None or held.version != expect:
+            elif found is None or found.version != expect:
                 return False
             scratch = path.with_suffix(f".{new_id()}.tmp")
             scratch.write_text(approval.model_dump_json(indent=2), encoding="utf-8")
             scratch.replace(path)
             return True
-        finally:
-            lock.unlink(missing_ok=True)
 
     async def load(self, approval_id: str) -> Approval | None:
         return await asyncio.to_thread(self._read, self._path(approval_id))
@@ -513,7 +545,8 @@ class Approvals:
             if not record.owned_by(user_id, tenant_id):
                 # In the words of one that does not exist: an id cannot be probed.
                 raise ApprovalError(f"no approval {approval_id!r}")
-            if agent is not None and record.agent != agent:
+            if agent is not None and agent not in (record.agent,
+                                                   record.origin.get("entry")):
                 raise ApprovalError(
                     f"approval {record.id} is for the agent {record.agent!r}, "
                     f"not {agent!r}")
@@ -611,11 +644,13 @@ class Approvals:
             if record.status != "pending":
                 raise ApprovalError(
                     f"approval {record.id} is already {record.status}")
-            if yes and not self.self_approval and record.user_id and by == record.user_id:
+            targets = [c for c in record.waiting if call in (None, c.id)]
+            own = bool(record.user_id) and by == record.user_id
+            if yes and own and (not self.self_approval
+                                or any(not c.self_approval for c in targets)):
                 raise ApprovalError(
                     "separation of duties: a request cannot be approved by the "
                     "person it was made for")
-            targets = [c for c in record.waiting if call in (None, c.id)]
             if yes and any(c.kind == "question" for c in targets):
                 if call is not None or all(c.kind == "question" for c in targets):
                     raise ApprovalError(
@@ -626,8 +661,16 @@ class Approvals:
                 raise ApprovalError(
                     f"approval {record.id} has no waiting call {call!r}")
             for item in targets:
-                item.status = "approved" if yes else "denied"
-                item.by, item.note, item.decided = by, note, time.time()
+                if yes and by in item.approved_by:
+                    raise ApprovalError(
+                        f"{by} has already approved {item.describe()}; it needs "
+                        f"{item.needs} different people")
+                item.votes.append({"approve": yes, "by": by, "note": note,
+                                   "at": time.time()})
+                # One no declines it. Yes takes as many people as it needs.
+                if not yes or len(item.approved_by) >= item.needs:
+                    item.status = "approved" if yes else "denied"
+                    item.by, item.note, item.decided = by, note, time.time()
             record._settle()
             return None
 

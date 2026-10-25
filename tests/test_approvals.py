@@ -388,16 +388,7 @@ async def test_without_a_store_or_with_someone_to_ask_nothing_changes(tmp_path):
     result = await agent.run("Refund order 1.")
     assert result.stop_reason == "end_turn" and asked == ["refund"]
     assert till.refunds == [("1", 1.0)] and await harness.approvals.list() == []
-
-    # A sub-agent cannot be left waiting inside its lead's tool call: refused there.
-    harness = Harness.local(tmp_path / "team", provider=FakeProvider([
-        tool_call("delegate", agent_name="clerk", task="Refund order 2."),
-        tool_call("refund", order_id="2", amount=2), "I could not.", "The clerk could not."]))
-    clerk = Agent("clerk", "Refunds.", tools=till.tools, harness=harness, memory=False)
-    lead = Agent("lead", subagents=[clerk], harness=harness, memory=False)
-    result = await lead.run("Have order 2 refunded.")
-    assert result.stop_reason == "end_turn" and await harness.approvals.list() == []
-    assert till.refunds == [("1", 1.0)]
+    # (A sub-agent's request now pauses the whole tree: tests/test_approvals_nested.py.)
 
 
 # --- stores -----------------------------------------------------------------------------

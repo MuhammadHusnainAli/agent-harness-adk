@@ -16,7 +16,7 @@ from typing import Any, Literal
 from pydantic import BaseModel, Field
 
 from .agent import Agent, _agent_count
-from .errors import ConfigurationError, HarnessError, SessionConflict
+from .errors import ApprovalError, ConfigurationError, HarnessError, SessionConflict
 from .harness import Harness
 from .llm_providers.base import model_info
 from .prompts import Prompt
@@ -29,7 +29,7 @@ from .types import Artifact, RunResult, Usage, new_id
 __all__ = ["Task", "Plan", "Review", "Orchestrator"]
 
 TaskStatus = Literal["pending", "running", "done", "failed", "blocked", "skipped",
-                     "replaced"]
+                     "replaced", "waiting"]
 
 
 class Task(BaseModel):
@@ -54,6 +54,11 @@ class Task(BaseModel):
     missing: str = ""
     #: The task this one was planned in place of, when one came back short.
     replaces: str = ""
+    #: Its worker stopped for a person ("waiting"): where, to carry on from.
+    paused: dict[str, Any] | None = None
+    #: The spec its worker was built from, so the same worker can be built
+    #: again in a process that picks the job up.
+    spec: dict[str, Any] | None = None
 
     @property
     def usable_output(self) -> str:
@@ -255,6 +260,10 @@ list the specific gaps — each one must be actionable as a task on its own.""",
 )
 
 
+class _Waiting(Exception):  # noqa: N818 - a signal inside `run`
+    """Tasks are waiting for people: the job stops here."""
+
+
 class Orchestrator:
     """Owns the goal, the plan, the budget and the answer."""
 
@@ -334,6 +343,8 @@ class Orchestrator:
         self._record: dict[str, Any] | None = None
         self._record_version = 0
         self._prior = Usage()
+        #: Tasks being carried on after a person answered: task id → its record.
+        self._answers: dict[str, Any] = {}
 
         # The manager owns the staffing decision through `staff()`, so it does not
         # need the spawn tool as well — `use_factory` is that switch. The knobs are
@@ -480,6 +491,13 @@ class Orchestrator:
         """Reuse a pre-defined sub-agent, or have the factory write a new one."""
         if task.agent and task.agent in self._live:
             return self._live[task.agent]
+        if task.spec is not None:
+            # Built before — in this process or one that is gone: the same worker.
+            spec = SubAgentSpec(**task.spec)
+            if spec.name not in self._live:
+                self._live[spec.name] = build_agent(spec, self.manager)
+            task.agent = spec.name
+            return self._live[spec.name]
 
         spec = self.bench.find(task.statement)
         reused = spec is not None
@@ -496,6 +514,7 @@ class Orchestrator:
 
         task.agent = spec.name
         task.reused = reused
+        task.spec = spec.model_dump(mode="json")
         if spec.name not in self._live:
             self._live[spec.name] = build_agent(spec, self.manager)
         if self.manager.memory:
@@ -525,11 +544,18 @@ class Orchestrator:
 
             task.attempts = attempt
             task.status = "running"
+            pausable = self.harness.approvals is not None
+            below = self._answers.pop(task.id, None)
             try:
                 # Its own ceiling if its spec set one; its spend counts to the job.
                 parent = self._job if self._job is not None else self.harness.guard
-                coro = worker.run(brief, messages=[],
-                                  guard=parent.child(worker.budget))
+                coro = (worker.run(below.task, guard=parent.child(worker.budget),
+                                   messages=[m.model_copy(deep=True)
+                                             for m in below.messages],
+                                   run_id=below.run_id, _resume=below, _nested=True)
+                        if below is not None else
+                        worker.run(brief, messages=[], guard=parent.child(worker.budget),
+                                   _nested=pausable))
                 result: RunResult = (
                     await asyncio.wait_for(coro, self.task_timeout)
                     if self.task_timeout else await coro
@@ -543,6 +569,14 @@ class Orchestrator:
                 continue
 
             task.cost_usd = round(task.cost_usd + result.cost_usd, 6)
+            if (pausable and result.stop_reason == "approval"
+                    and result.approval is not None):
+                # Its worker stopped for a person. The task waits — the job goes
+                # on with what does not depend on it, then stops to ask.
+                task.status = "waiting"
+                task.paused = result.approval.model_dump(mode="json")
+                task.error = None
+                return task
             # Partial delivery is kept: a task that failed halfway still leaves
             # something consolidation can use, and something you can debug from.
             if result.output:
@@ -919,6 +953,10 @@ class Orchestrator:
         A job that had finished returns what it produced.
         """
         record = await self.job(job_id)
+        if record.get("status") == "waiting":
+            raise ApprovalError(
+                f"job {job_id} is waiting for approval {record.get('approval')} — "
+                "carry it on with resume_approval once that is answered")
         if not record.get("plan"):
             return await self.run(record["request"], job_id=job_id, _resume=record)
         plan = Plan(**record["plan"])
@@ -934,6 +972,67 @@ class Orchestrator:
             result.spend = record.get("spend") or {}
             return result
         return await self.run(record["request"], plan=plan, job_id=job_id, _resume=record)
+
+    async def _pause(self, plan: Plan, waiting: list[Task], request: str,
+                     run_id: str) -> Any:
+        """Store the job's request to people: one call per waiting task, each
+        holding where that task's worker stopped."""
+        from .runtime.approvals import Approval, ApprovalCall
+
+        desk = self.harness.approvals
+        record = Approval(
+            run_id=run_id, agent=self.manager.name, task=request,
+            calls=[ApprovalCall(id=t.id, tool=t.agent, kind="agent",
+                                child=Approval(**t.paused),
+                                reason=f"task {t.id} is waiting")
+                   for t in waiting if t.paused],
+            usage=self._prior + (self._job.usage if self._job is not None else Usage()),
+            origin={"kind": "orchestrator", "job_id": run_id})
+        opened = await desk.open(record)
+        await self.harness.journal.write(
+            "decision", f"job {run_id} paused for approval {opened.id}: "
+            f"{opened.describe()}", agent=self.manager.name, run_id=run_id)
+        return opened
+
+    async def resume_approval(self, approval: Any) -> RunResult:
+        """Carry on a job that stopped because tasks were waiting for people.
+
+        Each waiting task's worker carries on from where it stopped; the job
+        then goes on as `resume` would — what had finished is not run again.
+        """
+        desk = self.harness.approvals
+        if desk is None:
+            raise ConfigurationError("this harness keeps no approvals")
+        approval_id = getattr(approval, "id", approval)
+        held = await desk.store.load(approval_id)
+        if held is not None and held.origin.get("kind") != "orchestrator":
+            raise ApprovalError(f"approval {approval_id} is not an orchestrator job's")
+        record = await desk.claim(approval_id, by=self.manager.name,
+                                  agent=self.manager.name)
+        try:
+            job = await self.job(record.origin["job_id"])
+            plan = Plan(**job["plan"])
+            for call in record.calls:
+                task = plan.by_id(call.id)
+                if task is None or call.child is None:
+                    continue
+                task.status, task.paused = "pending", None
+                self._answers[task.id] = call.child
+            for task in plan.tasks:
+                if task.status == "running":
+                    task.status = "pending"
+            result = await self.run(job["request"], plan=plan,
+                                    job_id=record.origin["job_id"], _resume=job)
+        except BaseException as exc:
+            await asyncio.shield(desk.finish(
+                record.id, failed=True,
+                outcome={"error": f"{type(exc).__name__}: {exc}"[:500]}))
+            raise
+        await desk.finish(record.id, failed=bool(result.error), outcome={
+            "stop_reason": result.stop_reason, "output": result.output[:500],
+            "error": result.error,
+            "next": result.approval.id if result.approval is not None else ""})
+        return result
 
     async def run(self, request: str, *, plan: Plan | None = None,
                   job_id: str | None = None,
@@ -992,6 +1091,13 @@ class Orchestrator:
                         deliverable, held = held, ""
                     else:
                         await self.execute(plan, request)
+                        waiting = [t for t in plan.tasks if t.status == "waiting"]
+                        if waiting:
+                            # Everything that could run has. What is left waits
+                            # for people: the job stops, and is stored to ask.
+                            result.approval = await self._pause(plan, waiting,
+                                                                request, run_id)
+                            break
                         deliverable = await self.consolidate(plan, request)
                         await self._checkpoint(plan, "consolidated",
                                                deliverable=deliverable, round=round_no)
@@ -1011,6 +1117,11 @@ class Orchestrator:
                                                          "is closed"))
                     await self._checkpoint(plan, "rework", round=round_no + 1)
 
+                if result.approval is not None:
+                    result.stop_reason = "approval"
+                    result.output = f"Waiting for approval: {result.approval.describe()}."
+                    result.data = {"plan": plan.model_dump(mode="json")}
+                    raise _Waiting
                 result.output = deliverable
                 result.data = {"plan": plan.model_dump(mode="json"),
                                "review": review.model_dump()}
@@ -1025,6 +1136,8 @@ class Orchestrator:
                     result.budget_exceeded = "estimate"
                 if not review.accepted:
                     result.error = None  # delivered, but flagged as short of the bar
+            except _Waiting:
+                pass
             except Exception as exc:  # the manager reports, it does not crash the caller
                 result.error = f"{type(exc).__name__}: {exc}"
                 result.stop_reason = "error"
@@ -1066,7 +1179,12 @@ class Orchestrator:
             held["calls"] += used.calls
         result.spend["by_agent"] = dict(sorted(merged.items()))
         # The last word on the job, for whoever asks after it — or resumes it.
-        if "is being run by another process" not in (result.error or ""):
+        if result.approval is not None:
+            self._job = job
+            await self._checkpoint(plan, "waiting", status="waiting",
+                                   approval=result.approval.id, spend=result.spend)
+            self._job = None
+        elif "is being run by another process" not in (result.error or ""):
             self._job = job
             await self._checkpoint(
                 plan, "finished", status="failed" if result.error else "done",

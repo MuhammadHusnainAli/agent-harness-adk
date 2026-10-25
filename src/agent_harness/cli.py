@@ -323,11 +323,12 @@ async def _search(args: argparse.Namespace) -> int:
 
 def _waiting(approval: Any) -> str:
     """What to do about a run that stopped to ask."""
-    calls = "\n".join(f"  {c.describe()}" + (f"  — {c.reason}" if c.reason else "")
-                      for c in approval.calls)
+    calls = "\n".join(
+        f"  {' → '.join(path)}: {c.describe()}" + (f"  — {c.reason}" if c.reason else "")
+        for path, c in approval.leaves())
     decide = (f"  agent-harness approvals answer {approval.id} --text ANSWER --by NAME\n"
               if approval.questions else "")
-    if any(c.kind == "tool" for c in approval.calls):
+    if any(c.kind == "tool" for _, c in approval.leaves()):
         decide += f"  agent-harness approvals approve {approval.id} --by NAME\n"
     return (f"waiting for approval {approval.id}:\n{calls}\n{decide}"
             f"  agent-harness approvals resume {approval.id}   (with the same options "
@@ -364,9 +365,12 @@ async def _approvals(args: argparse.Namespace) -> int:
             print(f"{record.id}  {'expired' if record.expired else record.status}\n"
                   f"agent    {record.agent}\ntask     {record.task[:300]}\n"
                   f"session  {record.session_id or '(not kept)'}  step {record.step}")
-            for call in record.calls:
+            for path, call in record.leaves():
                 who = f"  by {call.by}" + (f": {call.note}" if call.note else "")
-                print(f"  [{call.status}] {call.describe()}"
+                where = f"{' → '.join(path)}: " if len(path) > 1 else ""
+                needs = (f"  ({len(call.approved_by)} of {call.needs} approvals)"
+                         if call.needs > 1 else "")
+                print(f"  [{call.status}] {where}{call.describe()}{needs}"
                       + (f"  → {call.answer}" if call.answer else "")
                       + (who if call.by else "")
                       + (f"\n      why: {call.reason}" if call.reason else ""))

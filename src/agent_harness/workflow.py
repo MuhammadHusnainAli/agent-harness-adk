@@ -61,11 +61,18 @@ from collections import ChainMap
 from collections.abc import AsyncIterator, Awaitable, Callable, Iterable, Mapping
 from dataclasses import dataclass, field
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any, Literal
 
 from pydantic import BaseModel, ConfigDict, Field, ValidationError, model_validator
 
-from .errors import ConfigurationError, HarnessError, StopRequested, WorkflowError
+from .errors import (
+    ApprovalError,
+    ConfigurationError,
+    HarnessError,
+    StopRequested,
+    WorkflowError,
+)
 from .governance.expr import _NAMES, FUNCTIONS, compile_expr
 from .harness import Harness
 from .runtime.budget import Budget, BudgetGuard
@@ -395,9 +402,12 @@ class WorkflowResult(BaseModel):
 
     workflow: str = ""
     run_id: str = Field(default_factory=lambda: new_id("wf"))
-    status: Literal["done", "failed", "stopped"] = "done"
+    status: Literal["done", "failed", "stopped", "paused"] = "done"
     output: Any = None
     inputs: dict[str, Any] = Field(default_factory=dict)
+    #: A step stopped for a person: the stored request. `resume_approval(id)`
+    #: carries the run on once it is answered.
+    approval: Any = None
     state: dict[str, Any] = Field(default_factory=dict)
     steps: dict[str, StepResult] = Field(default_factory=dict)
     error: str | None = None
@@ -421,6 +431,19 @@ class WorkflowResult(BaseModel):
 # ----------------------------------------------------------------------
 # running
 # ----------------------------------------------------------------------
+class _Paused(Exception):  # noqa: N818 - a signal, carried up to `run`
+    """A step stopped for a person. `run` stores the workflow as it stands."""
+
+    def __init__(self, call: Any) -> None:
+        super().__init__(call.describe())
+        self.call = call
+
+
+#: Steps that do something themselves. When one finishes its result is kept, so
+#: a workflow picked up again after a pause does not do it twice.
+_LEAVES = frozenset({"agent", "tool", "set", "wait"})
+
+
 class _Return(Exception):
     """A `return` step: the workflow is finished, with this."""
 
@@ -441,6 +464,12 @@ class _Scope:
     state: dict[str, Any]
     steps: Any                         # id → StepResult
     names: dict[str, Any] = field(default_factory=dict)
+    #: Where this scope stands — the steps around it, the pass of a loop or a
+    #: foreach — so a step has one address however many times its id recurs.
+    path: str = ""
+
+    def at(self, step: Step) -> str:
+        return f"{self.path}/{step.id}"
 
     def context(self) -> dict[str, Any]:
         return {"previous": None, **self.names, "inputs": self.inputs,
@@ -451,7 +480,8 @@ class _Scope:
         With `own_steps`, what its steps come to is not seen outside it — one
         pass of a `foreach` does not read another's."""
         steps = ChainMap({}, self.steps) if own_steps else self.steps
-        return _Scope(self.inputs, self.state, steps, {**self.names, **names})
+        path = names.pop("_path", self.path)
+        return _Scope(self.inputs, self.state, steps, {**self.names, **names}, path)
 
 
 @dataclass
@@ -466,6 +496,13 @@ class _Run:
     failed: str = ""
     threads: dict[str, Session] = field(default_factory=dict)
     artifacts: list[Any] = field(default_factory=list)
+    #: May a step stop for a person (the harness keeps approvals)?
+    pausable: bool = False
+    #: What finished leaf steps came to, by address — kept, and replayed.
+    memo: dict[str, dict[str, Any]] = field(default_factory=dict)
+    #: The decided calls of a run being picked up again, by address.
+    answers: dict[str, Any] = field(default_factory=dict)
+    approval_id: str = ""
 
 
 class Workflow:
@@ -698,19 +735,29 @@ class Workflow:
     # ---- running -----------------------------------------------------------
     async def run(self, inputs: Any = None, *, state: Mapping[str, Any] | None = None,
                   on_event: Callable[[WorkflowEvent], Any] | None = None,
-                  run_id: str | None = None) -> WorkflowResult:
+                  run_id: str | None = None, _replay: Any = None) -> WorkflowResult:
         """Run it to the end and return what it came to.
 
         A step that fails ends the run with `result.error` set — it is not
         raised. What is raised is a mistake in the call: an input that is
         missing, or one the workflow does not take.
+
+        On a harness that keeps approvals, a step that needs a person — a tool
+        that asks first, or an agent that stopped to ask — stops the run with
+        `status == "paused"` and `result.approval` stored. Once it is answered,
+        `resume_approval(id)` carries the run on.
         """
         harness = self.harness
-        values = self._inputs(inputs)
-        result = WorkflowResult(workflow=self.name, run_id=run_id or new_id("wf"),
-                                inputs=values)
+        held = _replay.origin if _replay is not None else {}
+        values = held["inputs"] if _replay is not None else self._inputs(inputs)
+        result = WorkflowResult(
+            workflow=self.name, run_id=held.get("run_id") or run_id or new_id("wf"),
+            inputs=values)
         shared: dict[str, Any] = json.loads(json.dumps(_plain(self.spec.state)))
-        shared.update(state or {})
+        shared.update(held.get("state") if _replay is not None else (state or {}))
+        # The state as it stood before any step: where a picked-up run starts
+        # again, replaying what finished steps wrote to it.
+        initial = json.loads(json.dumps(shared, default=str))
 
         def emit(event: WorkflowEvent) -> None:
             if on_event is not None:
@@ -718,7 +765,15 @@ class Workflow:
 
         guard = (BudgetGuard(self.spec.budget, parent=harness.guard)
                  if self.spec.budget is not None else None)
-        run = _Run(id=result.run_id, guard=guard, emit=emit)
+        run = _Run(id=result.run_id, guard=guard, emit=emit,
+                   pausable=harness.approvals is not None)
+        if _replay is not None:
+            run.memo = dict(held.get("memo") or {})
+            run.answers = {c.id: c for c in _replay.calls}
+            run.approval_id = _replay.id
+            run.usage, run.cost = _replay.usage, float(held.get("cost") or 0.0)
+            run.threads = {name: Session(**kept)
+                           for name, kept in (held.get("threads") or {}).items()}
         scope = _Scope(values, shared, {})
         began = time.perf_counter()
 
@@ -743,6 +798,8 @@ class Workflow:
                                  if self.spec.output is not None else last)
             except _Return as done:
                 result.output = done.value
+            except _Paused as stopped:
+                await self._pause(result, run, stopped.call, values, initial)
             except StopRequested as exc:
                 result.status, result.error = "stopped", str(exc)
             except Exception as exc:
@@ -770,6 +827,59 @@ class Workflow:
                                  workflow=self.name, result=result)
         emit(WorkflowEvent(type="workflow_end", text=result.status,
                            data={"result": result}))
+        return result
+
+    async def _pause(self, result: WorkflowResult, run: _Run, call: Any,
+                     values: dict[str, Any], start: dict[str, Any]) -> None:
+        """Store the run as it stands, for a person to answer."""
+        from .runtime.approvals import Approval
+
+        record = Approval(
+            run_id=run.id, agent=self.name, task=f"workflow {self.name}",
+            calls=[call], usage=run.usage,
+            origin={"kind": "workflow", "workflow": self.name, "run_id": run.id,
+                    "inputs": values, "state": start, "memo": run.memo,
+                    "cost": run.cost,
+                    "threads": {name: thread.model_dump(mode="json")
+                                for name, thread in run.threads.items()}})
+        try:
+            result.approval = await self.harness.approvals.open(record)
+        except Exception as exc:
+            result.status = "failed"
+            result.error = f"the workflow could not be paused for approval: {exc}"
+            return
+        result.status = "paused"
+        await self.harness.journal.write(
+            "decision", f"{self.name} paused for approval {record.id}: "
+            f"{record.describe()}", agent=self.name, run_id=run.id)
+
+    async def resume_approval(self, approval: Any, **kwargs: Any) -> WorkflowResult:
+        """Carry on a workflow that stopped for a person.
+
+        It runs again from its inputs, and every step that had finished comes
+        back as it finished — not run again. The step that stopped picks up
+        where it stopped: an agent from its step, a tool with the arguments
+        that were approved. It may stop again further on.
+        """
+        desk = self.harness.approvals
+        if desk is None:
+            raise ConfigurationError(f"{self.name}: this harness keeps no approvals")
+        approval_id = getattr(approval, "id", approval)
+        held = await desk.store.load(approval_id)
+        if held is not None and held.origin.get("kind") != "workflow":
+            raise ApprovalError(f"approval {approval_id} is not a workflow's")
+        record = await desk.claim(approval_id, by=self.name, agent=self.name)
+        try:
+            result = await self.run(_replay=record, **kwargs)
+        except BaseException as exc:
+            await asyncio.shield(desk.finish(
+                record.id, failed=True,
+                outcome={"error": f"{type(exc).__name__}: {exc}"[:500]}))
+            raise
+        await desk.finish(record.id, failed=result.status == "failed", outcome={
+            "stop_reason": result.status, "output": _text(result.output)[:500],
+            "error": result.error,
+            "next": getattr(result.approval, "id", "") if result.approval else ""})
         return result
 
     def run_sync(self, inputs: Any = None, **kwargs: Any) -> WorkflowResult:
@@ -910,9 +1020,18 @@ class Workflow:
         began = time.perf_counter()
         retry = step.retry or Retry(max=0)
         problem, nested = "", False
+        address = scope.at(step)
+        kept = run.memo.get(address) if step.kind in _LEAVES else None
+        if kept is not None:
+            # Done before the pause this run is picked up from: what it came to
+            # is used as it was, and what it wrote to the state is written again.
+            for name, value in kept.items():
+                setattr(outcome, name, value)
+            if step.kind == "set" and isinstance(outcome.output, dict):
+                scope.state.update(outcome.output)
         with harness.tracer.span(f"step:{step.id}", kind="workflow_step",
                                  step_kind=step.kind) as span:
-            for attempt in range(1, retry.max + 2):
+            for attempt in (range(1, retry.max + 2) if kept is None else ()):
                 outcome.attempts = attempt
                 try:
                     asked = await harness.hooks.emit(
@@ -925,7 +1044,7 @@ class Workflow:
                                        step.timeout, f"step {step.id!r}")
                     problem = ""
                     break
-                except (_Return, StopRequested, asyncio.CancelledError):
+                except (_Return, _Paused, StopRequested, asyncio.CancelledError):
                     raise
                 except Exception as exc:
                     run.failed = run.failed or step.id
@@ -963,6 +1082,9 @@ class Workflow:
 
         if outcome.attempts > 1:
             run.failed = ""                      # it got there in the end
+        if step.kind in _LEAVES and kept is None:
+            run.memo[address] = json.loads(json.dumps(
+                outcome.model_dump(exclude={"id", "kind"}), default=str))
         if step.save:
             scope.state[step.save] = (outcome.data if outcome.data is not None
                                       else outcome.output)
@@ -981,14 +1103,31 @@ class Workflow:
         """Do what the step is, and write what it came to on `outcome`."""
         kind = step.kind
         context = scope.context()
+        here = scope.at(step)
 
         if kind == "agent":
-            await self._agent(step, context, run, outcome)
+            await self._agent(step, context, run, outcome, here)
 
         elif kind == "tool":
             args = render(step.args, context)
-            called = await self.runner.call_tool(step.tool, args, run_id=run.id,
-                                                 guard=run.guard)
+            answer = run.answers.get(here)
+            if answer is not None and answer.status != "approved":
+                why = (f"declined by {answer.by}" + (f": {answer.note}" if answer.note
+                                                      else "")
+                       if answer.status == "denied"
+                       else "the request for approval expired without an answer")
+                raise WorkflowError(f"Not permitted: {why}")
+            called = await self.runner.call_tool(
+                step.tool, args, run_id=run.id, guard=run.guard, call_id=here,
+                pausable=run.pausable and answer is None,
+                approval=(SimpleNamespace(calls=[answer], id=run.approval_id)
+                          if answer is not None else None))
+            if called.pending:
+                from .runtime.approvals import ApprovalCall
+
+                raise _Paused(ApprovalCall(
+                    id=here, tool=step.tool, args=called.pending["args"],
+                    reason=called.pending["reason"], **called.pending.get("call", {})))
             if called.is_error:
                 raise WorkflowError(called.content)
             outcome.output = called.value if called.value is not None else called.content
@@ -1016,12 +1155,13 @@ class Workflow:
             raise _Return(render(step.return_, context))
 
         elif kind == "steps":
-            outcome.output = await self._sequence(step.steps or [], scope.child(), run)
+            outcome.output = await self._sequence(step.steps or [], scope.child(_path=here),
+                                                  run)
 
         elif kind == "parallel":
             branches = step.parallel or []
             results = await self._fan(
-                [lambda b=branch: self._step(b, scope.child(), run)
+                [lambda b=branch: self._step(b, scope.child(_path=here), run)
                  for branch in branches], step.concurrency)
             outcome.output = {r.id: r.output for r in results if r.status == "done"}
 
@@ -1038,7 +1178,8 @@ class Workflow:
                     f"foreach needs a list — got {type(items).__name__}")
 
             async def one(index: int, item: Any) -> Any:
-                inner = scope.child(own_steps=True, **{step.as_: item, "index": index})
+                inner = scope.child(own_steps=True, _path=f"{here}[{index}]",
+                                    **{step.as_: item, "index": index})
                 return await self._sequence(step.steps or [], inner, run)
 
             outcome.output = await self._fan(
@@ -1052,6 +1193,7 @@ class Workflow:
             last: Any = None
             outcome.exhausted = True
             for index in range(loop.max):
+                inner.path = f"{here}#{index}"
                 inner.names["loop"] = {"index": index, "iteration": index + 1,
                                        "max": loop.max}
                 if loop.while_ is not None and not compile_expr(
@@ -1073,7 +1215,7 @@ class Workflow:
             taken = bool(compile_expr(_bare(step.if_ or ""))(context))
             outcome.branch = "then" if taken else "else"
             body = step.then if taken else step.else_
-            outcome.output = (await self._sequence(body, scope.child(), run)
+            outcome.output = (await self._sequence(body, scope.child(_path=here), run)
                               if body else None)
 
         elif kind == "switch":
@@ -1082,15 +1224,15 @@ class Workflow:
                 if case.when is None or compile_expr(_bare(case.when))(context):
                     outcome.branch = (f"case {index + 1}" if case.when is not None
                                       else "default")
-                    outcome.output = await self._sequence(case.steps, scope.child(),
-                                                          run)
+                    outcome.output = await self._sequence(
+                        case.steps, scope.child(_path=f"{here}:{index}"), run)
                     break
 
         elif kind == "graph":
-            outcome.output, _ = await self._graph(step, scope, run)
+            outcome.output, _ = await self._graph(step, scope.child(_path=here), run)
 
     async def _agent(self, step: Step, context: dict[str, Any], run: _Run,
-                     outcome: StepResult) -> None:
+                     outcome: StepResult, here: str = "") -> None:
         name = step.agent if isinstance(step.agent, str) else step.id
         agent = self.agents[name]
         if step.input is not None:
@@ -1113,8 +1255,30 @@ class Workflow:
             kwargs["attachments"] = files if isinstance(files, list) else [files]
         if run.guard is not None:
             kwargs["guard"] = run.guard.child(agent.budget)
+        if run.pausable:
+            kwargs["_nested"] = True             # it may stop for a person; so may this
+        answer = run.answers.get(here)
+        if answer is not None and answer.child is not None:
+            # This step stopped for a person: carried on from where it stopped.
+            below = answer.child
+            asked = below.task
+            kwargs.update(messages=[m.model_copy(deep=True) for m in below.messages],
+                          run_id=below.run_id, _resume=below)
+            if below.notebook:
+                from .modes import Notebook
+
+                kwargs["notebook"] = Notebook.load(below.notebook)
 
         result = await agent.run(_text(asked), **kwargs)
+        if (run.pausable and result.stop_reason == "approval"
+                and result.approval is not None):
+            from .runtime.approvals import ApprovalCall
+
+            run.usage += result.usage
+            run.cost += result.cost_usd
+            raise _Paused(ApprovalCall(
+                id=here, tool=step.id, kind="agent", child=result.approval,
+                reason=f"{result.approval.agent} is waiting"))
         run.usage += result.usage
         for child in result.children:
             run.usage += child.usage

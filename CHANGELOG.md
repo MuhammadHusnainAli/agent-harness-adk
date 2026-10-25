@@ -86,7 +86,40 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   the model was asked once per step.
 - `examples/25_workers.py`.
 
+**Durable approvals everywhere**
+- A request made inside a sub-agent stops the whole tree. Each level's record
+  holds the record of the level below (`ApprovalCall.kind == "agent"`,
+  `child`). `resume_approval` on the top agent carries every level on from its
+  own record; nothing that finished runs again, and no level is asked again.
+  Run-time specialists keep their `spec` and are built again in a new process.
+- `Approval.leaves()` and per-call `path` in `summary()`. `describe()` names
+  the chain of agents. `Approval.origin` records what the pause belongs to.
+- Handoff chains pause where the conversation is. The approval is resumable
+  from the entry agent, which routes to the agent holding the conversation,
+  inside the handoff loop.
+- Workflows: tool and agent steps pause the run (`status == "paused"`,
+  `result.approval`). `Workflow.resume_approval(id)` replays the run from its
+  inputs; finished leaf steps (`agent`, `tool`, `set`, `wait`) return their
+  recorded results, and steps have a structural address, so passes of
+  `foreach` and loops are told apart.
+- Orchestrator: a task whose worker stops is `waiting`. The job runs what it
+  can, then stops with one approval for every waiting task.
+  `Orchestrator.resume_approval(id)` carries each on. `Task.spec` keeps the
+  worker's spec; `resume()` refuses a job that is waiting.
+- Governance `require_approval` on a tool pauses the run when the oversight
+  desk has nobody to ask. Calls carry `needs` (quorum), `votes`,
+  `self_approval` and `rules`; `approve` counts distinct people, and one no
+  declines. `HookContext.pause()`, and `pre_tool` receives `pausable` and
+  `approved_by`.
+- `Agent.call_tool(pausable=, approval=, call_id=)`.
+- `agent-harness approvals show` lists each decision with its path and quorum.
+
 ### Fixed
+- `FileSessionStore`: two processes that loaded the same version of a session
+  could both save over it. The version check and the write now happen under a
+  lock file every process respects (`runtime.session.exclusive`, which the file
+  approval store now shares). A test races eight processes and exactly one save
+  goes in.
 - SQLite: several processes opening a new database file at once could fail
   with "database is locked" while switching to WAL. The switch is now retried
   for up to the connection's timeout.

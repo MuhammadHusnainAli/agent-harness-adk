@@ -15,6 +15,7 @@ import json
 import re
 import time
 from collections.abc import AsyncIterator, Awaitable, Callable, Iterable, Sequence
+from dataclasses import dataclass
 from typing import Any
 
 from pydantic import BaseModel, ValidationError
@@ -79,6 +80,18 @@ from .types import (
 from .versioning import AgentVersion
 
 __all__ = ["Agent"]
+
+
+@dataclass
+class _ChildPending:
+    """What `delegate` or `spawn_agent` hands back when the sub-agent stopped to
+    wait for a person: its record, kept inside the lead's own."""
+
+    record: Any
+    spec: dict[str, Any] | None = None
+
+    def __str__(self) -> str:
+        return "Waiting for approval."
 
 MAX_RUNTIME_AGENTS = 100
 
@@ -713,8 +726,25 @@ class Agent:
                 "(or a store) to the Harness that the run was paused on")
         user = self.trace.user_id if self.trace is not None else None
         tenant = self.trace.tenant_id if self.trace is not None else None
-        record = await desk.claim(getattr(approval, "id", approval), by=self.name,
+        approval_id = getattr(approval, "id", approval)
+        held = await desk.store.load(approval_id)
+        kind = (held.origin.get("kind") if held is not None else None) or "agent"
+        if kind != "agent":
+            raise ApprovalError(
+                f"approval {approval_id} is a {kind}'s — resume it with "
+                f"{'Workflow' if kind == 'workflow' else 'Orchestrator'}.resume_approval")
+        # Handed on before it stopped: the agent that had the conversation then
+        # is the one that carries it on, reached from the one first asked.
+        holder: Agent | None = self
+        if held is not None and held.agent != self.name:
+            holder = self.handoff_agent(held.agent)
+            if holder is None and held.origin.get("entry") == self.name:
+                raise ApprovalError(
+                    f"approval {approval_id} stopped in {held.agent!r}, which "
+                    f"{self.name} can no longer hand the conversation to")
+        record = await desk.claim(approval_id, by=self.name,
                                   user_id=user, tenant_id=tenant, agent=self.name)
+        holder = holder or self
         final: RunResult | None = None
         try:
             session: Session | None = None
@@ -726,10 +756,17 @@ class Agent:
                     session = None          # gone, or never kept: the record is enough
             notebook = Notebook.load(record.notebook) if record.notebook else None
             history = [m.model_copy(deep=True) for m in record.messages]
-            async for event in self._drive(
-                    record.task, token_stream=token_stream, session=session,
-                    messages=history, run_id=record.run_id, notebook=notebook,
-                    _resume=record, **kwargs):
+            # Through the handoff loop when there is one, so the agent carrying
+            # on may hand the conversation on again.
+            drive = (self._converse(record.task, token_stream=token_stream,
+                                    _start=holder, session=session, messages=history,
+                                    run_id=record.run_id, notebook=notebook,
+                                    _resume=record, **kwargs)
+                     if self._handoffs or holder is not self else
+                     self._drive(record.task, token_stream=token_stream, session=session,
+                                 messages=history, run_id=record.run_id,
+                                 notebook=notebook, _resume=record, **kwargs))
+            async for event in drive:
                 if event.type == "run_end":
                     final = event.data.get("result")
                 yield event
@@ -758,7 +795,7 @@ class Agent:
             tenant_id=session.tenant_id, task=task, model=model or "", step=step,
             calls=[ApprovalCall(id=o.call_id, tool=o.name, args=o.pending["args"],
                                 reason=o.pending["reason"],
-                                **o.pending.get("question", {}))
+                                **o.pending.get("call", {}))
                    for o in outcomes if o.pending],
             done=[{"id": o.call_id, "name": o.name, "content": o.content,
                    "is_error": o.is_error,
@@ -1076,6 +1113,7 @@ class Agent:
         return self._converse(task, token_stream=True, **kwargs)
 
     async def _converse(self, task: str | Message, *, token_stream: bool = False,
+                        _start: Agent | None = None,
                         **kwargs: Any) -> AsyncIterator[StreamEvent]:
         """One run, as the caller sees it — however many agents it takes.
 
@@ -1102,7 +1140,10 @@ class Agent:
                   if key in kwargs}
 
         agent, call = self, dict(kwargs)
-        if messages is None and (threaded or session is not None):
+        if _start is not None:
+            # Picked back up where it stopped, by the agent that had it then.
+            agent, relay.keeper, relay.session = _start, _start.name, session
+        elif messages is None and (threaded or session is not None):
             # A conversation being continued: who was it left with?
             held = await self._session(session, threaded=threaded)
             if session is not None:
@@ -1195,6 +1236,7 @@ class Agent:
         _relay: Relay | None = None,
         _resume: Any = None,
         _durable: Callable[..., Awaitable[None]] | None = None,
+        _nested: bool = False,
     ) -> AsyncIterator[StreamEvent]:
         harness = self.harness
         relay = _relay
@@ -1222,10 +1264,10 @@ class Agent:
         if relay is not None:
             relay.attach(session_obj)
         # A run can stop and wait for a person only where it can be picked up
-        # again: at the top of a conversation, not inside a sub-agent's task or
-        # a chain of handoffs.
-        pausable = (harness.approvals is not None and relay is None
-                    and (not one_off or resuming))
+        # again: a conversation, or — `_nested` — a task run for something that
+        # can itself be stopped and picked up: a lead, a workflow, a job.
+        pausable = (harness.approvals is not None
+                    and (not one_off or resuming or _nested))
         paused: Any = None
         if resuming and self.budget:
             # What it spent before it stopped still counts against its ceiling.
@@ -1780,7 +1822,15 @@ class Agent:
                 if self._log is not None and self._log.id == session_obj.id:
                     self._log = session_obj
 
-            if paused is not None and result.stop_reason == "approval":
+            if paused is not None and result.stop_reason == "approval" and _nested:
+                # Handed up, not stored: whoever ran this keeps it inside its
+                # own record, and resumes it from there.
+                paused.usage = result.usage
+                result.approval = paused
+            elif paused is not None and result.stop_reason == "approval":
+                if relay is not None:
+                    # Resumable from the agent the conversation was first given to.
+                    paused.origin = {"kind": "agent", "entry": relay.entry}
                 # Stored after the session, so the record knows which version of
                 # the conversation it belongs to.
                 stored = self.persist_session and not one_off
@@ -1971,6 +2021,10 @@ class Agent:
                     media=[ImageBlock(**m) for m in held.get("media") or []
                            if isinstance(m, dict) and m.get("type") == "image"])
             verdict = decided.get(call.id)
+            if verdict is not None and verdict.kind == "agent":
+                # A sub-agent below was stopped. It is carried on from its own
+                # record — not started again — and may stop again.
+                return await self._continue_child(call, verdict, ctx)
             if verdict is not None and verdict.kind == "question":
                 # Asked before the pause, answered (or not) since. Not asked again.
                 if verdict.status == "approved":
@@ -2052,20 +2106,33 @@ class Agent:
                                        is_error=True)
 
             args = dict(call.input)
+            record = ctx.state.get("approval")
+            grant = next((c for c in record.calls
+                          if c.id == call.id and c.status == "approved"), None
+                         ) if record is not None else None
+            pausable = bool(ctx.state.get("pausable")) and grant is None
             hook = await self.hooks.emit("pre_tool", agent=self.name, run_id=run_id,
                                             step=step, tool=call.name, args=args,
                                             tags=sorted(entry.tags),
-                                            permission=entry.permission)
+                                            permission=entry.permission,
+                                            pausable=pausable,
+                                            approved_by=(grant.approved_by or [grant.by]
+                                                         if grant else []))
             if hook.blocked:
                 return ToolOutcome(call_id=call.id, name=call.name,
                                    content=f"Blocked: {hook.reason}", is_error=True)
             if hook.replaced and isinstance(hook.replacement, dict):
                 args = hook.replacement
-
-            record = ctx.state.get("approval")
-            grant = next((c for c in record.calls
-                          if c.id == call.id and c.status == "approved"), None
-                         ) if record is not None else None
+            if hook.paused and pausable:
+                # A rule — governance's `require_approval` — wants people to
+                # decide this call, and nobody here can. The run stops on it.
+                harness.audit.record(self.name, "tool_call", target=call.name,
+                                     decision="pending", run_id=run_id, args=args,
+                                     reason=hook.reason)
+                return ToolOutcome(
+                    call_id=call.id, name=call.name, content="Waiting for approval.",
+                    pending={"reason": hook.reason or "needs approval", "args": args,
+                             "call": dict(hook.pause_call)})
             if grant is not None and _canonical(grant.args) != _canonical(args):
                 # Approved for one thing, about to do another. It does neither.
                 span.status = "error"
@@ -2116,6 +2183,8 @@ class Agent:
             guard.tool_call()
             started = time.perf_counter()
             outcome = await entry.run(call.id, args, ctx)
+            if isinstance(outcome.value, _ChildPending):
+                return self._child_pending(call, outcome.value, args)
             if isinstance(outcome.value, AskPending):
                 # A question nobody here can answer: the run stops on it.
                 asked = outcome.value
@@ -2125,7 +2194,7 @@ class Agent:
                 return ToolOutcome(
                     call_id=call.id, name=call.name, content="Waiting for an answer.",
                     pending={"reason": "a question for the person", "args": args,
-                             "question": {"kind": "question",
+                             "call": {"kind": "question",
                                           "question": asked.question,
                                           "options": list(asked.options),
                                           "allow_other": asked.allow_other,
@@ -2162,7 +2231,8 @@ class Agent:
     async def call_tool(self, name: str, args: dict[str, Any] | None = None, *,
                         run_id: str = "", step: int = 0,
                         guard: BudgetGuard | None = None,
-                        result: RunResult | None = None) -> ToolOutcome:
+                        result: RunResult | None = None, call_id: str | None = None,
+                        pausable: bool = False, approval: Any = None) -> ToolOutcome:
         """Run one of this agent's tools under all of its rails, outside a run.
 
         For when something other than this agent's own loop decides which tool
@@ -2170,14 +2240,21 @@ class Agent:
         passes the guardrails, the hooks, the permission gate, the audit trail
         and the budget, exactly as it would have inside a run. Never raises: a
         refusal or a failure comes back as an outcome with `is_error` set.
+
+        `pausable`: a call that needs a person and has nobody here comes back
+        with `pending` set instead of refused, for the caller to stop on.
+        `approval` (with `call_id`) is the decided record it runs under then.
         """
         guard = guard or self.harness.guard
-        call = ToolUseBlock(name=name, input=dict(args or {}))
+        call = ToolUseBlock(name=name, input=dict(args or {}),
+                            **({"id": call_id} if call_id else {}))
         ctx = ToolContext(
             agent=self.name, run_id=run_id, step=step, workspace=self.workspace,
             memory=self.memory, harness=self.harness,
             state={"result": result or RunResult(agent=self.name, run_id=run_id),
-                   "guard": guard, "subagent_memory": None, "notebook": None})
+                   "guard": guard, "subagent_memory": None, "notebook": None,
+                   "pausable": pausable and self.harness.approvals is not None,
+                   "approval": approval})
         try:
             return await self._run_tool(call, ctx=ctx, guard=guard, run_id=run_id,
                                         step=step)
@@ -2336,7 +2413,10 @@ class Agent:
         child = build_agent(spec, parent=self)
         self._subagents[child.name] = child
         self.tools.add(self._delegate_tool())   # it can be re-used by name now
-        return await self._run_child(child, task, "", ctx)
+        # The spec goes with it, so a process that picks a stopped run up can
+        # build the same specialist again rather than ask for a new one.
+        return await self._run_child(child, task, "", ctx,
+                                     spec=spec.model_dump(mode="json"))
 
     def _subagent_catalogue(self) -> str:
         return "; ".join(f"{n}: {a.description}" for n, a in self._subagents.items())
@@ -2362,11 +2442,14 @@ class Agent:
         return await self._run_child(child, task, context, ctx)
 
     async def _run_child(self, child: Agent, task: str, context: str = "",
-                         ctx: ToolContext | None = None) -> str:
+                         ctx: ToolContext | None = None, *, resume: Any = None,
+                         spec: dict[str, Any] | None = None) -> Any:
         """Run one sub-agent under this agent's budget and hand back its result.
 
         Shared by `delegate` (reuse) and `spawn_agent` (build one), so both go
-        through the same budget, tracing, memory and hand-back path.
+        through the same budget, tracing, memory and hand-back path. Where this
+        run can stop for a person, so can the sub-agent's: it hands back a
+        `_ChildPending` instead of a result. `resume` carries on one that was.
         """
         parent_result: RunResult | None = (ctx.state.get("result") if ctx else None)
         guard: BudgetGuard = (ctx.state.get("guard") if ctx else None) or self.harness.guard
@@ -2395,13 +2478,24 @@ class Agent:
                       "`record_source` and cite it by the number that returns — "
                       "[n] after the claim it supports.")
 
+        nested = bool(ctx is not None and ctx.state.get("pausable"))
+        again: dict[str, Any] = {}
+        if resume is not None:
+            # Where it stopped: its conversation, its notebook, its step.
+            brief = resume.task
+            again = {"messages": [m.model_copy(deep=True) for m in resume.messages],
+                     "run_id": resume.run_id, "_resume": resume}
+            if resume.notebook:
+                shared = Notebook.load(resume.notebook)
         with self.harness.tracer.span(f"subagent:{child.name}", kind="subagent") as span:
             child_result = await child.run(
                 brief,
-                messages=[],  # every sub-agent starts clean
+                **({"messages": []} if resume is None else {}),  # every sub-agent starts clean
                 guard=guard.child(child.budget),
                 subagent_memory=sub_memory,
                 notebook=shared,
+                _nested=nested,
+                **again,
             )
             span.set(cost_usd=child_result.cost_usd, steps=child_result.steps,
                      error=child_result.error)
@@ -2414,6 +2508,9 @@ class Agent:
                                                  child_result.usage.total_tokens)
         await self.hooks.emit("subagent_end", agent=child.name, result=child_result)
 
+        if (nested and child_result.stop_reason == "approval"
+                and child_result.approval is not None):
+            return _ChildPending(child_result.approval, spec)
         if child_result.error:
             return f"[{child.name} failed] {child_result.error}"
         handback = child_result.output
@@ -2421,6 +2518,43 @@ class Agent:
             names = ", ".join(a.name for a in child_result.artifacts)
             handback += f"\n\nArtefacts produced: {names}"
         return handback
+
+    def _child_pending(self, call: ToolUseBlock, waiting: _ChildPending,
+                       args: dict[str, Any]) -> ToolOutcome:
+        """The call that ran a sub-agent, as one waiting on that sub-agent's
+        approval — so this run stops too, with the sub-agent's record inside."""
+        below = waiting.record
+        self.harness.audit.record(self.name, "tool_call", target=call.name,
+                                  decision="pending", reason="a sub-agent is waiting",
+                                  sub_agent=below.agent)
+        return ToolOutcome(
+            call_id=call.id, name=call.name, content="Waiting for approval.",
+            pending={"reason": f"{below.agent} is waiting: {below.describe()}",
+                     "args": args,
+                     "call": {"kind": "agent", "child": below, "spec": waiting.spec}})
+
+    async def _continue_child(self, call: ToolUseBlock, verdict: Any,
+                              ctx: ToolContext) -> ToolOutcome:
+        """Carry on a sub-agent that stopped for a person, from its record."""
+        below = verdict.child
+        child = self._subagents.get(below.agent)
+        if child is None and verdict.spec:
+            # Written at run time, in a process that is gone: built again from
+            # the same spec, so it is the same specialist that carries on.
+            from .subagents import SubAgentSpec, build_agent
+
+            child = build_agent(SubAgentSpec(**verdict.spec), parent=self)
+            self._subagents[child.name] = child
+        if child is None:
+            return ToolOutcome(
+                call_id=call.id, name=call.name, is_error=True,
+                content=f"[{below.agent} cannot carry on] there is no sub-agent of "
+                        "that name here any more")
+        value = await self._run_child(child, below.task, "", ctx, resume=below,
+                                      spec=verdict.spec)
+        if isinstance(value, _ChildPending):
+            return self._child_pending(call, value, dict(call.input))
+        return ToolOutcome(call_id=call.id, name=call.name, content=str(value))
 
     # ------------------------------------------------------------------
     # handoff
