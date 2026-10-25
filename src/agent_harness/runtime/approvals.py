@@ -203,6 +203,29 @@ class Approval(BaseModel):
 # ----------------------------------------------------------------------
 # stores
 # ----------------------------------------------------------------------
+async def change_record(load: Callable[[str], Any], save: Callable[[Any], Any],
+                        record_id: str, edit: Callable[[Any], Any], *,
+                        error: type[Exception], what: str,
+                        attempts: int = 8) -> Any:
+    """Load a versioned record, edit it, save it — and again from the top if
+    someone else saved it in between, which `save` signals with
+    `SessionConflict`. `edit` raises to refuse, or returns False to leave the
+    record as it is. What makes a claim count once: approvals and queued runs
+    are both taken this way."""
+    for _ in range(attempts):
+        record = await load(record_id)
+        if record is None:
+            raise error(f"no {what} {record_id!r}")
+        if edit(record) is False:
+            return record
+        record.updated = time.time()
+        try:
+            return await save(record)
+        except SessionConflict:
+            continue
+    raise error(f"{what} {record_id} could not be saved: it kept changing")
+
+
 class ApprovalStore(ABC):
     """Where paused runs are kept. `save` must refuse a stale write — that
     refusal is what makes a run resume once and a decision count once."""
@@ -229,18 +252,8 @@ class ApprovalStore(ABC):
                      edit: Callable[[Approval], Any]) -> Approval:
         """Load, edit, save — again if someone else saved in between. `edit`
         raises to refuse, or returns False to leave the record as it is."""
-        for _ in range(8):
-            record = await self.load(approval_id)
-            if record is None:
-                raise ApprovalError(f"no approval {approval_id!r}")
-            if edit(record) is False:
-                return record
-            record.updated = time.time()
-            try:
-                return await self.save(record)
-            except SessionConflict:
-                continue
-        raise ApprovalError(f"approval {approval_id} could not be saved: it kept changing")
+        return await change_record(self.load, self.save, approval_id, edit,
+                                   error=ApprovalError, what="approval")
 
 
 class MemoryApprovalStore(ApprovalStore):

@@ -36,6 +36,12 @@ from .spec import SpecCompiler
 __all__ = ["Harness"]
 
 
+def _file_jobs(path: Path) -> Any:
+    from .runtime.jobs import JobQueue, job_store
+
+    return JobQueue(job_store(f"sqlite:///{path}"))
+
+
 def _file_approvals(path: Path) -> Any:
     from .runtime.approvals import Approvals, FileApprovalStore
 
@@ -90,6 +96,11 @@ class Harness:
     #: Keys in the shared store start with this, so harnesses that should not
     #: share limits can share a store.
     shared_scope: str = "harness"
+    #: Where runs queued for a worker are kept — a `JobQueue`, a `JobStore`, a
+    #: URL, or True for the database the sessions are in. With one,
+    #: `agent.submit(task)` queues a run and `Worker` processes carry it out,
+    #: picking a run up from its last step if the worker running it dies.
+    jobs: Any = None
     _guard: BudgetGuard | None = field(default=None, repr=False)
     _rate: RateGuard | None = field(default=None, repr=False)
     _ledger: Any = field(default=None, repr=False)
@@ -138,6 +149,16 @@ class Harness:
                 self.shared = shared_state(self.shared)
         else:
             self.shared = None
+        if self.jobs is not None and self.jobs is not False:
+            from .runtime.jobs import JobQueue, job_store
+
+            if not isinstance(self.jobs, JobQueue):
+                self.jobs = JobQueue(job_store(
+                    self.sessions if self.jobs is True else self.jobs))
+            if self.jobs.audit is None:
+                self.jobs.audit = self.audit.record
+        else:
+            self.jobs = None
         if self.governance is not None:
             self.governance.attach(self)
 
@@ -232,6 +253,7 @@ class Harness:
             "deliverables": lambda: DeliverableStore(base / "deliverables"),
             "audit": lambda: AuditTrail(base / "audit.jsonl"),
             "approvals": lambda: _file_approvals(base / "approvals"),
+            "jobs": lambda: _file_jobs(base / "jobs.db"),
         }
         built = {name: (make() if callable(make) and name != "tracer" else make)
                  for name, make in parts.items() if name not in kwargs}
@@ -251,8 +273,10 @@ class Harness:
         from .sessions import session_provider
 
         store = memory_provider(url)
-        # A run paused for approval is kept beside the chats, in the same database.
+        # A run paused for approval, or queued for a worker, is kept beside the
+        # chats, in the same database.
         kwargs.setdefault("approvals", True)
+        kwargs.setdefault("jobs", True)
         return cls(memory_store=store, sessions=session_provider(store), **kwargs)
 
     @classmethod
@@ -291,5 +315,7 @@ class Harness:
         await self.sessions.aclose()
         if self.shared is not None:
             await self.shared.aclose()
+        if self.jobs is not None:
+            await self.jobs.store.aclose()
         if self.speech is not None and hasattr(self.speech, "aclose"):
             await self.speech.aclose()

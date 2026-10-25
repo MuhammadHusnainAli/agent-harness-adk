@@ -2305,6 +2305,62 @@ still refused when nobody is there to ask, as before — and governance's
 `require_approval` rules still wait in the process that asked.
 `examples/23_approvals.py` plays the whole of it over a SQLite file.
 
+## Runs that outlive their worker
+
+`agent.run()` belongs to the process that called it. Kill that process and
+the run is lost. A run submitted to a queue belongs to the queue instead:
+
+```python
+harness = Harness(sessions="postgresql://user:pass@host/agents", jobs=True)
+support = Agent("support", tools=[find_order, refund], harness=harness)
+
+job = await support.submit("Order 4182 was charged twice.")   # returns at once
+
+# in each worker process — as many as you like, on as many machines
+await Worker(harness.jobs, {"support": support}, concurrency=4).serve()
+
+done = await harness.jobs.wait(job.id)
+done.status, done.result["output"]
+```
+
+A worker claims a run and holds it under a lease (a minute by default), which
+it renews with heartbeats. While the run goes, the worker writes it into the
+job record twice per step: when the step starts, and when the model has chosen
+its tools. If the worker dies, its lease runs out and another worker claims the
+run from what was written last:
+
+- **Finished steps are not done again**, and the model is not asked again what
+  the interrupted step was. The tools of that step, the one in flight, run a
+  second time. Nothing else does.
+- **Once.** A claim is a write the store refuses to a second taker; this is
+  the same claim code approvals use. Each later write (heartbeat, checkpoint,
+  result) carries the claim's token. So a worker that was only slow, and
+  whose run has since been taken over, is refused at its next write and
+  stops. It does not finish the run a second time.
+- **Retries resume.** A run that raises is tried again after `retry_delay`,
+  doubled each attempt, from its last checkpoint. A worker dying counts as an
+  attempt. After `max_attempts` (3) the run is `failed`, with the reason.
+- **Cancel.** `jobs.cancel(id)` stops a queued run from starting, and a
+  running one at its next step. `worker.stop()` hands its runs back to the
+  queue at once, to carry on elsewhere.
+- **Whose.** A job runs for the user and tenant `submit` took from the agent's
+  trace, in its own session. A `session_id=` continues that conversation.
+  `get`, `list` and `cancel` take `user_id=` / `tenant_id=`.
+  `job.history` says which worker held it and how each let go.
+
+`jobs=True` keeps the queue in the database the sessions are in: a table in
+SQL (SQLite, PostgreSQL, MySQL), or in Redis hashes and sorted sets with a
+stream that wakes idle workers. `Harness.local()` uses `jobs.db` in its
+directory, `Harness.on(url)` turns it on by itself, and a URL or a `JobStore`
+of your own works too. `JobQueue(store, lease=, max_attempts=, retry_delay=)`
+tunes it. A worker given `lambda job: build_agent(job)` instead of a mapping
+builds an agent per job, for example for a per-user trace.
+
+A run that pauses for [approval](#approvals-that-outlive-the-process) finishes
+its job with `result["approval"]` set. A task is text; attachments are not
+queued. `examples/25_workers.py` kills a worker mid-run and lets a second
+finish it.
+
 ## Governance: the laws your agents run under
 
 ```python
@@ -2943,6 +2999,35 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - Verified with three processes over SQLite (in the test suite), and over real
   Redis 7 and PostgreSQL 17: a $0.30 budget at $0.01 a call made exactly 30
   calls, and a 4-per-window limit never let a fifth through.
+
+**Runs that outlive their worker — `agent.submit`, `JobQueue`, `Worker`**
+- `agent.submit(task, session_id=, delay=, max_attempts=, metadata=)` queues a
+  run instead of running it. `Harness(jobs=True | url | JobStore | JobQueue)`.
+  `Harness.local()` keeps the queue in `jobs.db`, and `Harness.on(url)` turns
+  it on.
+- `Worker(queue, {"name": agent} | make(job), concurrency=, heartbeat=, poll=)`
+  with `serve(max_jobs=)`, `run_one()` and `stop(release=)`. A worker claims a
+  run under a lease and renews it with heartbeats.
+- The run is written into the job record when each step starts and when the
+  model has chosen its tools. A run whose worker died is taken over from
+  there: finished steps are not repeated, and only the tools of the step in
+  flight run again.
+- Every write a worker makes carries its claim's token, so a slow worker whose
+  run was taken over is refused (`LeaseLost`) and stops.
+- `JobQueue`: `submit`, `get`, `list`, `cancel`, `wait`, `claim`, `heartbeat`,
+  `checkpoint`, `finish`, `fail` (retried later from the checkpoint, with a
+  doubling delay, up to `max_attempts`) and `release`.
+- Stores: `MemoryJobStore`, `SQLJobStore` (SQLite, PostgreSQL, MySQL; indexed
+  on status and due time) and `RedisJobStore` (hashes, sorted sets for what
+  is due and whose lease ran out, and a stream that wakes idle workers).
+  `job_store(url | session store | backend)`.
+- Approvals' compare-and-change loop is now `change_record`, shared by
+  approvals and jobs.
+- Verified by killing a worker process mid-tool and letting another finish
+  the run: over SQLite (in the test suite), and over real Redis 7 and
+  PostgreSQL 17. In each case steps 1–2 ran once, step 3's tool ran twice, and
+  the model was asked once per step.
+- `examples/25_workers.py`.
 
 ### Fixed
 - SQLite: several processes opening a new database file at once could fail
@@ -4420,7 +4505,7 @@ For answers to common questions about this code of conduct, see the FAQ at
 
 ### `Agent`  (class)
 One accountable agent: a model, a prompt, its tools, and its sub-agents.
-Methods: `add_handoff(self, entry: Any) -> Handoff`, `add_skill(self, skill: Skill | str) -> Skill`, `add_subagent(self, entry: Any) -> Agent`, `add_tool(self, item: Tool | Callable[..., Any]) -> Tool`, `answer(self, approval: Any, text: str, *, by: str | None = None, call: str | None = None, **kwargs: Any) -> RunResult`, `as_tool(self, name: str | None = None, description: str | None = None, *, cacheable: bool = False) -> Tool`, `call_tool(self, name: str, args: dict[str, Any] | None = None, *, run_id: str = , step: int = 0, guard: BudgetGuard | None = None, result: RunResult | None = None) -> ToolOutcome`, `close_session(self, summary: str | None = None) -> str`, `handoff_agent(self, name: str) -> Agent | None`, `new_session(self) -> None`, `produce(self, name: str, content: str, **kw: Any) -> Artifact`, `resume(self, session: str, *, sandbox_id: str | None = None) -> Session`, `resume_approval(self, approval: Any, **kwargs: Any) -> RunResult`, `run(self, task: str | Message, *, version: str | None = None, **kwargs: Any) -> RunResult`, `run_sync(self, task: str | Message, **kwargs: Any) -> RunResult`, `stream(self, task: str | Message, *, version: str | None = None, **kwargs: Any) -> AsyncIterator[StreamEvent]`, `stream_approval(self, approval: Any, **kwargs: Any) -> AsyncIterator[StreamEvent]`, `use(self, version: str) -> Agent`, `version_spec(self, version: str | None = None) -> AgentVersion | None`
+Methods: `add_handoff(self, entry: Any) -> Handoff`, `add_skill(self, skill: Skill | str) -> Skill`, `add_subagent(self, entry: Any) -> Agent`, `add_tool(self, item: Tool | Callable[..., Any]) -> Tool`, `answer(self, approval: Any, text: str, *, by: str | None = None, call: str | None = None, **kwargs: Any) -> RunResult`, `as_tool(self, name: str | None = None, description: str | None = None, *, cacheable: bool = False) -> Tool`, `call_tool(self, name: str, args: dict[str, Any] | None = None, *, run_id: str = , step: int = 0, guard: BudgetGuard | None = None, result: RunResult | None = None) -> ToolOutcome`, `close_session(self, summary: str | None = None) -> str`, `handoff_agent(self, name: str) -> Agent | None`, `new_session(self) -> None`, `produce(self, name: str, content: str, **kw: Any) -> Artifact`, `resume(self, session: str, *, sandbox_id: str | None = None) -> Session`, `resume_approval(self, approval: Any, **kwargs: Any) -> RunResult`, `run(self, task: str | Message, *, version: str | None = None, **kwargs: Any) -> RunResult`, `run_sync(self, task: str | Message, **kwargs: Any) -> RunResult`, `stream(self, task: str | Message, *, version: str | None = None, **kwargs: Any) -> AsyncIterator[StreamEvent]`, `stream_approval(self, approval: Any, **kwargs: Any) -> AsyncIterator[StreamEvent]`, `submit(self, task: str, *, session_id: str | None = None, **kwargs: Any) -> Any`, `use(self, version: str) -> Agent`, `version_spec(self, version: str | None = None) -> AgentVersion | None`
 Properties: available_versions, content_guardrails, conversational, depth, factory, handoffs, provider, runtime_agents_remaining, subagents, version
 
 ### `Harness`  (class)
@@ -5221,7 +5306,7 @@ An MCP server misbehaved.
 
 ## Also exported
 
-`Handoff`, `HandoffRecord`, `OpenAICompatibleProvider`, `OpenRouterProvider`, `GroqProvider`, `TogetherProvider`, `DeepSeekProvider`, `MistralProvider`, `XAIProvider`, `FireworksProvider`, `CerebrasProvider`, `OllamaProvider`, `LMStudioProvider`, `VLLMProvider`, `list_llm_providers`, `describe_llm_provider`, `check_llm_provider`, `ping_llm_provider`, `ProviderSpec`, `ProviderField`, `ProviderCheck`, `ParameterPlan`, `validate_parameters`, `RetryPolicy`, `RetryEvent`, `CircuitBreaker`, `MCPAgentServer`, `Governance`, `AgentIdentity`, `Approvals`, `Approval`, `ApprovalCall`, `ApprovalStore`, `MemoryApprovalStore`, `FileApprovalStore`, `SessionApprovalStore`, `ApprovalError`, `QuotaExceededError`, `AuthenticationError`, `InvalidRequestError`, `ModelNotFoundError`, `ContextWindowExceededError`, `ProviderTimeoutError`, `ProviderConnectionError`, `ProviderUnavailableError`, `WorkflowError`, `Workflow`, `WorkflowSpec`, `WorkflowResult`, `WorkflowEvent`, `StepResult`, `A2AServer`, `A2AClient`, `RemoteAgent`, `A2AError`, `OpenAPIToolkit`, `openapi_tools`, `WebSearch`, `make_search_tool`, `KnowledgeBase`, `vector_store`, `SharedState`, `MemorySharedState`, `SQLSharedState`, `RedisSharedState`, `SharedBudget`, `SharedWindow`, `SharedCircuitBreaker`, `shared_state`, `VectorRecord`, `VectorHit`, `VectorStoreError`, `ImageGenerator`, `image_tools`, `GeneratedImage`, `Browser`, `browser_tools`, `computer_tool`, `Computer`, `BrowserComputer`, `DesktopComputer`
+`Handoff`, `HandoffRecord`, `OpenAICompatibleProvider`, `OpenRouterProvider`, `GroqProvider`, `TogetherProvider`, `DeepSeekProvider`, `MistralProvider`, `XAIProvider`, `FireworksProvider`, `CerebrasProvider`, `OllamaProvider`, `LMStudioProvider`, `VLLMProvider`, `list_llm_providers`, `describe_llm_provider`, `check_llm_provider`, `ping_llm_provider`, `ProviderSpec`, `ProviderField`, `ProviderCheck`, `ParameterPlan`, `validate_parameters`, `RetryPolicy`, `RetryEvent`, `CircuitBreaker`, `MCPAgentServer`, `Governance`, `AgentIdentity`, `Approvals`, `Approval`, `ApprovalCall`, `ApprovalStore`, `MemoryApprovalStore`, `FileApprovalStore`, `SessionApprovalStore`, `ApprovalError`, `QuotaExceededError`, `AuthenticationError`, `InvalidRequestError`, `ModelNotFoundError`, `ContextWindowExceededError`, `ProviderTimeoutError`, `ProviderConnectionError`, `ProviderUnavailableError`, `WorkflowError`, `Workflow`, `WorkflowSpec`, `WorkflowResult`, `WorkflowEvent`, `StepResult`, `A2AServer`, `A2AClient`, `RemoteAgent`, `A2AError`, `OpenAPIToolkit`, `openapi_tools`, `WebSearch`, `make_search_tool`, `KnowledgeBase`, `vector_store`, `SharedState`, `MemorySharedState`, `SQLSharedState`, `RedisSharedState`, `SharedBudget`, `SharedWindow`, `SharedCircuitBreaker`, `shared_state`, `Job`, `JobQueue`, `Worker`, `JobStore`, `MemoryJobStore`, `SQLJobStore`, `RedisJobStore`, `job_store`, `JobError`, `VectorRecord`, `VectorHit`, `VectorStoreError`, `ImageGenerator`, `image_tools`, `GeneratedImage`, `Browser`, `browser_tools`, `computer_tool`, `Computer`, `BrowserComputer`, `DesktopComputer`
 
 ---
 

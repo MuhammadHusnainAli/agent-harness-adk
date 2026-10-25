@@ -14,7 +14,7 @@ import asyncio
 import json
 import re
 import time
-from collections.abc import AsyncIterator, Callable, Iterable, Sequence
+from collections.abc import AsyncIterator, Awaitable, Callable, Iterable, Sequence
 from typing import Any
 
 from pydantic import BaseModel, ValidationError
@@ -652,6 +652,29 @@ class Agent:
         """`resume_approval`, as a stream of events."""
         return self._resumed(approval, token_stream=True, **kwargs)
 
+    async def submit(self, task: str, *, session_id: str | None = None,
+                     **kwargs: Any) -> Any:
+        """Queue this run for a worker instead of running it here.
+
+            job = await agent.submit("Reconcile March.")
+            done = await agent.harness.jobs.wait(job.id)
+
+        The run belongs to the queue, not to this process: a `Worker` that has
+        this agent takes it, and if that worker dies another carries the run
+        on from its last step. It runs for whoever this agent's trace names.
+        Options: `delay`, `max_attempts`, `metadata`.
+        """
+        queue = self.harness.jobs
+        if queue is None:
+            raise ConfigurationError(
+                f"{self.name}: this harness has no job queue — pass jobs=True (or a "
+                "store or URL) to the Harness")
+        return await queue.submit(
+            self.name, task, session_id=session_id,
+            user_id=self.trace.user_id if self.trace is not None else None,
+            tenant_id=self.trace.tenant_id if self.trace is not None else None,
+            **kwargs)
+
     async def answer(self, approval: Any, text: str, *, by: str | None = None,
                      call: str | None = None, **kwargs: Any) -> RunResult:
         """Answer the question a run stopped on, and carry the run on.
@@ -1171,6 +1194,7 @@ class Agent:
         attachments: Iterable[Any] = (),
         _relay: Relay | None = None,
         _resume: Any = None,
+        _durable: Callable[..., Awaitable[None]] | None = None,
     ) -> AsyncIterator[StreamEvent]:
         harness = self.harness
         relay = _relay
@@ -1273,7 +1297,8 @@ class Agent:
                     result.session_id = session_obj.id
                     result.warnings.append(
                         f"session {moved} moved on while this run waited for "
-                        f"approval; the run is kept as {session_obj.id}")
+                        f"{getattr(_resume, 'waited_for', 'approval')}; the run is "
+                        f"kept as {session_obj.id}")
             if relay is not None:
                 # Every agent in a chain adds to the one record the first found.
                 if takeover:
@@ -1381,7 +1406,17 @@ class Agent:
                     await self.hooks.emit("step_start", agent=self.name,
                                              run_id=run_id, step=step)
 
-                    finishing = resuming and step == first_step
+                    # An approval stops mid-step, with the tools chosen; a queued
+                    # run may also be picked up at the start of one.
+                    finishing = (resuming and step == first_step
+                                 and getattr(_resume, "finish", True))
+                    if _durable is not None and not finishing:
+                        # Everything up to this step is kept, so a worker that
+                        # takes the run over starts here and repeats nothing.
+                        await _durable(stage="ready", step=step, history=history,
+                                       usage=(_resume.usage + result.usage
+                                              if resuming else result.usage),
+                                       notebook=notebook, session=session_obj)
                     if finishing:
                         # The step that was waiting: the model already asked for
                         # these tools, so it is not asked again.
@@ -1471,6 +1506,14 @@ class Agent:
                             ))
 
                         calls = response.tool_uses
+                        if _durable is not None and calls:
+                            # The model's choice is kept before the tools run:
+                            # taken over now, only these tools run again.
+                            await _durable(stage="decided", step=step,
+                                           history=history,
+                                           usage=(_resume.usage + result.usage
+                                                  if resuming else result.usage),
+                                           notebook=notebook, session=session_obj)
                     if calls:
                         outcomes = await self._execute_tools(
                             calls, run_id=run_id, step=step, guard=guard,

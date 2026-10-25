@@ -57,6 +57,35 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   Redis 7 and PostgreSQL 17: a $0.30 budget at $0.01 a call made exactly 30
   calls, and a 4-per-window limit never let a fifth through.
 
+**Runs that outlive their worker — `agent.submit`, `JobQueue`, `Worker`**
+- `agent.submit(task, session_id=, delay=, max_attempts=, metadata=)` queues a
+  run instead of running it. `Harness(jobs=True | url | JobStore | JobQueue)`.
+  `Harness.local()` keeps the queue in `jobs.db`, and `Harness.on(url)` turns
+  it on.
+- `Worker(queue, {"name": agent} | make(job), concurrency=, heartbeat=, poll=)`
+  with `serve(max_jobs=)`, `run_one()` and `stop(release=)`. A worker claims a
+  run under a lease and renews it with heartbeats.
+- The run is written into the job record when each step starts and when the
+  model has chosen its tools. A run whose worker died is taken over from
+  there: finished steps are not repeated, and only the tools of the step in
+  flight run again.
+- Every write a worker makes carries its claim's token, so a slow worker whose
+  run was taken over is refused (`LeaseLost`) and stops.
+- `JobQueue`: `submit`, `get`, `list`, `cancel`, `wait`, `claim`, `heartbeat`,
+  `checkpoint`, `finish`, `fail` (retried later from the checkpoint, with a
+  doubling delay, up to `max_attempts`) and `release`.
+- Stores: `MemoryJobStore`, `SQLJobStore` (SQLite, PostgreSQL, MySQL; indexed
+  on status and due time) and `RedisJobStore` (hashes, sorted sets for what
+  is due and whose lease ran out, and a stream that wakes idle workers).
+  `job_store(url | session store | backend)`.
+- Approvals' compare-and-change loop is now `change_record`, shared by
+  approvals and jobs.
+- Verified by killing a worker process mid-tool and letting another finish
+  the run: over SQLite (in the test suite), and over real Redis 7 and
+  PostgreSQL 17. In each case steps 1–2 ran once, step 3's tool ran twice, and
+  the model was asked once per step.
+- `examples/25_workers.py`.
+
 ### Fixed
 - SQLite: several processes opening a new database file at once could fail
   with "database is locked" while switching to WAL. The switch is now retried

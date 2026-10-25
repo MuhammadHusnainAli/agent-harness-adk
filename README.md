@@ -2293,6 +2293,62 @@ still refused when nobody is there to ask, as before — and governance's
 `require_approval` rules still wait in the process that asked.
 `examples/23_approvals.py` plays the whole of it over a SQLite file.
 
+## Runs that outlive their worker
+
+`agent.run()` belongs to the process that called it. Kill that process and
+the run is lost. A run submitted to a queue belongs to the queue instead:
+
+```python
+harness = Harness(sessions="postgresql://user:pass@host/agents", jobs=True)
+support = Agent("support", tools=[find_order, refund], harness=harness)
+
+job = await support.submit("Order 4182 was charged twice.")   # returns at once
+
+# in each worker process — as many as you like, on as many machines
+await Worker(harness.jobs, {"support": support}, concurrency=4).serve()
+
+done = await harness.jobs.wait(job.id)
+done.status, done.result["output"]
+```
+
+A worker claims a run and holds it under a lease (a minute by default), which
+it renews with heartbeats. While the run goes, the worker writes it into the
+job record twice per step: when the step starts, and when the model has chosen
+its tools. If the worker dies, its lease runs out and another worker claims the
+run from what was written last:
+
+- **Finished steps are not done again**, and the model is not asked again what
+  the interrupted step was. The tools of that step, the one in flight, run a
+  second time. Nothing else does.
+- **Once.** A claim is a write the store refuses to a second taker; this is
+  the same claim code approvals use. Each later write (heartbeat, checkpoint,
+  result) carries the claim's token. So a worker that was only slow, and
+  whose run has since been taken over, is refused at its next write and
+  stops. It does not finish the run a second time.
+- **Retries resume.** A run that raises is tried again after `retry_delay`,
+  doubled each attempt, from its last checkpoint. A worker dying counts as an
+  attempt. After `max_attempts` (3) the run is `failed`, with the reason.
+- **Cancel.** `jobs.cancel(id)` stops a queued run from starting, and a
+  running one at its next step. `worker.stop()` hands its runs back to the
+  queue at once, to carry on elsewhere.
+- **Whose.** A job runs for the user and tenant `submit` took from the agent's
+  trace, in its own session. A `session_id=` continues that conversation.
+  `get`, `list` and `cancel` take `user_id=` / `tenant_id=`.
+  `job.history` says which worker held it and how each let go.
+
+`jobs=True` keeps the queue in the database the sessions are in: a table in
+SQL (SQLite, PostgreSQL, MySQL), or in Redis hashes and sorted sets with a
+stream that wakes idle workers. `Harness.local()` uses `jobs.db` in its
+directory, `Harness.on(url)` turns it on by itself, and a URL or a `JobStore`
+of your own works too. `JobQueue(store, lease=, max_attempts=, retry_delay=)`
+tunes it. A worker given `lambda job: build_agent(job)` instead of a mapping
+builds an agent per job, for example for a per-user trace.
+
+A run that pauses for [approval](#approvals-that-outlive-the-process) finishes
+its job with `result["approval"]` set. A task is text; attachments are not
+queued. `examples/25_workers.py` kills a worker mid-run and lets a second
+finish it.
+
 ## Governance: the laws your agents run under
 
 ```python

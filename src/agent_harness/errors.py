@@ -147,6 +147,11 @@ class ApprovalError(HarnessError):
     still waiting, was already answered, or was already resumed."""
 
 
+class JobError(HarnessError):
+    """A queued run could not be found, taken, or changed: it does not exist, it
+    is someone else's, or it has already finished."""
+
+
 class SessionConflict(HarnessError):
     """Someone else saved this session first.
 

@@ -33,6 +33,7 @@ from .errors import (
     GuardrailTripped,
     HarnessError,
     InvalidRequestError,
+    JobError,
     MaxStepsExceeded,
     MCPError,
     ModelNotFoundError,
@@ -276,7 +277,12 @@ _LAZY = {"MCPServer": "mcp", "MCPClient": "mcp", "MCPManager": "mcp",
          "SharedState": "runtime.shared", "MemorySharedState": "runtime.shared",
          "SQLSharedState": "runtime.shared", "RedisSharedState": "runtime.shared",
          "SharedBudget": "runtime.shared", "SharedWindow": "runtime.shared",
-         "SharedCircuitBreaker": "runtime.shared", "shared_state": "runtime.shared"}
+         "SharedCircuitBreaker": "runtime.shared", "shared_state": "runtime.shared",
+         # The job queue loads when a harness is given one.
+         "Job": "runtime.jobs", "JobQueue": "runtime.jobs", "Worker": "runtime.jobs",
+         "JobStore": "runtime.jobs", "MemoryJobStore": "runtime.jobs",
+         "SQLJobStore": "runtime.jobs", "RedisJobStore": "runtime.jobs",
+         "job_store": "runtime.jobs"}
 
 
 def __getattr__(name: str):
@@ -561,6 +567,15 @@ __all__ = [
     "SharedWindow",
     "SharedCircuitBreaker",
     "shared_state",
+    "Job",
+    "JobQueue",
+    "Worker",
+    "JobStore",
+    "MemoryJobStore",
+    "SQLJobStore",
+    "RedisJobStore",
+    "job_store",
+    "JobError",
     "VectorStore",
     "VectorRecord",
     "VectorHit",
