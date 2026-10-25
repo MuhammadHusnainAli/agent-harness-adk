@@ -773,6 +773,8 @@ class _Pickup:
     done: list[Any] = field(default_factory=list)
     calls: list[Any] = field(default_factory=list)
     waited_for: str = "another worker"
+    #: The depth the run was working at, when its mode chose one.
+    depth: str = ""
 
 
 AgentSource = Mapping[str, Any] | Callable[[Job], Any]
@@ -927,8 +929,8 @@ class Worker:
                 job, f"session {session_id} belongs to someone else", retry=False)
 
         async def keep(*, stage: str, step: int, history: list[Message], usage: Usage,
-                       notebook: Any, session: Any) -> None:
-            state = {"stage": stage, "step": step,
+                       notebook: Any, session: Any, depth: str = "") -> None:
+            state = {"stage": stage, "step": step, "depth": depth,
                      "messages": [m.model_dump(mode="json") for m in history],
                      "usage": usage.model_dump(mode="json"),
                      "notebook": notebook.dump() if notebook is not None else None,
@@ -948,7 +950,8 @@ class Worker:
                 id=job.id, step=int(point.get("step") or 1),
                 usage=Usage(**(point.get("usage") or {})),
                 session_version=int(point.get("session_version") or 0),
-                finish=point.get("stage") == "decided")
+                finish=point.get("stage") == "decided",
+                depth=str(point.get("depth") or ""))
         result = None
         try:
             async for event in agent._drive(job.task, **options):

@@ -155,6 +155,8 @@ class Approval(BaseModel):
     model: str = ""
     #: The step it stopped in. Resuming finishes this step, then goes on.
     step: int = 0
+    #: The depth the run was working at, when its mode chose one for the task.
+    depth: str = ""
     status: ApprovalStatus = "pending"
     calls: list[ApprovalCall] = Field(default_factory=list)
     #: What the other tools of that step returned. They are not run again.

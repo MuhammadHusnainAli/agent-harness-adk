@@ -86,6 +86,23 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   the model was asked once per step.
 - `examples/25_workers.py`.
 
+**Depth: `auto`, spend per depth, and cited figures**
+- `depth="auto"` (for `chat`, `research`, `cowork` and `voice`, given as a
+  string or as `modes.research("auto", ...)`) chooses the depth per run. Rules
+  decide first (`choose_depth`); when they cannot, one five-token call to the
+  cheapest model decides, charged to the run. The run uses that depth's
+  steps, tier, spend ceilings and instructions, except where the agent set
+  them itself. `RunResult.depth` and `RunResult.depth_reason` record the
+  choice; it is kept across approval pauses and job resumes. `Mode.auto_ask`
+  can turn the model call off.
+- A named depth carries spend ceilings (`modes.SPEND`: $0.05–$15 and
+  1–90 minutes per run, by mode and depth). They are filled into the agent's
+  budget where it left them unset. Each mode factory takes `max_usd=` and
+  `max_seconds=`.
+- Research sends back a report with a figure or a date that has no citation,
+  quoting the sentence (`Mode.cite_figures`, `modes.uncited_figures`).
+- `ContextAssembler.build(mode=)` for instructions per run.
+
 **Research follow-ups keep the ledger**
 - Research mode now keeps its conversation, so the next `run()` is a
   follow-up about the same report. Sources keep their numbers, new ones are
@@ -135,6 +152,10 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - `agent-harness approvals show` lists each decision with its path and quorum.
 
 ### Changed
+- An agent with a named depth now has that depth's spend and time ceilings
+  unless its budget sets them. A long `deep` run, or a `fast` one on an
+  expensive model, may now stop at its budget where it did not before.
+- Research reports with uncited figures or dates are sent back.
 - Research mode is conversational by default. A research agent run twice now
   treats the second run as a follow-up about the same report. Pass
   `modes.research(follow_ups=False)`, or call `new_session()` between reports,

@@ -113,6 +113,32 @@ router would have picked anyway.
 | `chat` steps | 6 | 12 | 20 |
 | `research` steps · sources needed · helpers | 12 · 2 · 0 | 30 · 4 · 3 | 60 · 8 · 6 |
 | `cowork` steps · helpers | 25 · 0 | 60 · 3 | 120 · 8 |
+| spend per run, `chat` · `research` · `cowork` | $0.05 · $0.25 · $0.50 | $0.25 · $1.50 · $3 | $1 · $6 · $15 |
+| time per run, `chat` · `research` · `cowork` | 1 · 5 · 10 min | 3 · 15 · 30 min | 10 · 45 · 90 min |
+
+The spend and time ceilings come with a named depth, so `fast` is cheap as well
+as quick. They fill only the parts of the agent's `budget` it left unset: a
+`Budget(max_usd=2)` keeps its $2. A run that reaches one stops cleanly with
+`stop_reason == "budget"`, like any budget. `modes.research("fast",
+max_usd=0.10)` sets a mode's own. With no depth named, there are none, as
+before.
+
+`depth="auto"` chooses the depth per run, from the task. Rules settle what
+they can: "comprehensive", "thorough" and long briefs are deep; "quickly",
+"briefly" and short questions are fast. Only when the rules cannot tell is
+the cheapest model asked, in one five-token call that is paid for and goes
+through the same rate limits, budget and governance as any call. The run then
+takes that depth's steps, tier, spend and instructions, wherever the agent did
+not set them itself:
+
+```python
+agent = Agent("analyst", mode="research", depth="auto", tools=[search, fetch])
+result = await agent.run("Quickly: what was Q3 revenue?")
+result.depth, result.depth_reason      # ("fast", "asked for 'quickly'")
+```
+
+An agent bound to one provider object keeps its own model whatever the depth,
+since a model picked by tier may not be one that provider serves.
 
 A mode only fills in what you left unset — `Agent(mode="cowork", max_steps=10)`
 takes ten steps, and `model=` is never overridden. To tune a mode itself, build it:
@@ -150,6 +176,11 @@ result.violations   # [] — or what the report still lacks
   one thing across the whole run.
 - With nothing to read with — no tool, no sub-agent — the run fails before the
   first model call, not after a report written from memory.
+- A sentence that gives a figure or a date and cites nothing ("Costs were
+  3.1M.") is sent back with that sentence quoted, so the agent adds `[n]` or
+  removes the figure. A citation anywhere in the sentence covers it. Model
+  names like "Q3" or "GPT-4", list numbering, code and the source list do not
+  count as figures.
 - **Follow-ups keep the ledger.** The next `run()` is a question about the
   same report. It continues the conversation, and `[2]` still means the
   second source. The agent answers from what is recorded where it can,

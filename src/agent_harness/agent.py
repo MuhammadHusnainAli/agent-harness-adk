@@ -49,7 +49,7 @@ from .llm_providers.base import CompletionRequest, Provider
 from .llm_providers.parameters import GENERATION_PARAMETERS, validate_parameters
 from .memory.manager import MemoryManager
 from .memory.trace import Trace
-from .modes import LEAD, AskPending, Mode, Notebook, resolve_mode
+from .modes import LEAD, AskPending, Mode, Notebook, choose_depth, depth_budget, resolve_mode
 from .prompts import Prompt
 from .runtime.budget import Budget, BudgetGuard
 from .runtime.checkpoints import Checkpoint
@@ -362,6 +362,12 @@ class Agent:
         except ConfigurationError as exc:
             raise ConfigurationError(f"{name}: {exc}") from None
         profile = self.mode
+        #: What was said outright, so a mode that picks its depth per run
+        #: (`depth="auto"`) leaves it alone.
+        self._said = {"max_steps": max_steps is not None,
+                      "tier": tier is not None or model is not None}
+        self._budget_given = budget
+        budget = depth_budget(budget, profile)
         if max_steps is None:
             max_steps = profile.max_steps if profile else 20
         if workspace is None:
@@ -1253,11 +1259,31 @@ class Agent:
         # only the history to carry on from.
         takeover = relay is not None and relay.takeover
         run_id = run_id or new_id("run")
-        guard = guard or (BudgetGuard(self.budget, parent=harness.guard)
-                          if self.budget else harness.guard)
+        # The way of working for this run. A mode that chooses its depth per
+        # task chooses it now, and the run takes that depth's steps, model,
+        # spend and instructions — where the agent did not say otherwise.
+        profile = self.mode
+        choosing = profile is not None and profile.auto
+        depth_reason, chose_usage = "", None
+        if choosing:
+            if resuming and getattr(_resume, "depth", ""):
+                level, depth_reason = _resume.depth, "kept from before the pause"
+            else:
+                asked = task.text if isinstance(task, Message) else str(task)
+                level, depth_reason, chose_usage = await self._pick_depth(asked, run_id)
+            profile = profile.at(level)
+        run_budget = (depth_budget(self._budget_given, profile) if choosing
+                      else self.budget)
+        guard = guard or (BudgetGuard(run_budget, parent=harness.guard)
+                          if run_budget else harness.guard)
         memory = memory if memory is not None else self.memory
-        steps_allowed = max_steps or self.max_steps
-        model = model or self.model
+        steps_allowed = max_steps or (
+            profile.max_steps if choosing and not self._said["max_steps"]
+            else self.max_steps)
+        model = model or (
+            harness.router.pick(tier=profile.tier)[0]
+            if (choosing and not self._said["tier"] and profile.tier
+                and not self._fixed_provider()) else self.model)
         # Handed a history, this is a one-off (a sub-agent's task, a replay) and
         # has no business reading or moving the agent's own conversation.
         threaded = (self.conversational or self._following) and messages is None
@@ -1286,9 +1312,11 @@ class Agent:
         attached = [*task_message.media, *attachments]
 
         result = RunResult(agent=self.name, run_id=run_id, session_id=session_obj.id)
-        profile = self.mode
+        if chose_usage is not None:
+            result.usage += chose_usage          # what choosing the depth cost
         if profile is not None:
             result.mode, result.depth = profile.name, profile.depth
+            result.depth_reason = depth_reason
             if notebook is None and profile.keeps_notebook:
                 carried = relay.notebook if takeover else None
                 held = session_obj.metadata.get("notebook")
@@ -1478,7 +1506,8 @@ class Agent:
                         await _durable(stage="ready", step=step, history=history,
                                        usage=(_resume.usage + result.usage
                                               if resuming else result.usage),
-                                       notebook=notebook, session=session_obj)
+                                       notebook=notebook, session=session_obj,
+                                       depth=result.depth if choosing else "")
                     if finishing:
                         # The step that was waiting: the model already asked for
                         # these tools, so it is not asked again.
@@ -1496,6 +1525,8 @@ class Agent:
                         system = await self.assembler.build(
                             query=task_text, tool_names=self.tools.names,
                             output_contract=contract,
+                            mode=(profile.prompt(self.tools.names) if choosing
+                                  else None),
                         )
                         tool_choice = self.tool_choice
                         # A mode's last step is for handing over, not for one more
@@ -1575,7 +1606,8 @@ class Agent:
                                            history=history,
                                            usage=(_resume.usage + result.usage
                                                   if resuming else result.usage),
-                                           notebook=notebook, session=session_obj)
+                                           notebook=notebook, session=session_obj,
+                                           depth=result.depth if choosing else "")
                     if calls:
                         outcomes = await self._execute_tools(
                             calls, run_id=run_id, step=step, guard=guard,
@@ -1592,6 +1624,7 @@ class Agent:
                                 calls, outcomes, history=history, run_id=run_id,
                                 step=step, task=task_text, model=model,
                                 session=session_obj, notebook=notebook)
+                            paused.depth = result.depth if choosing else ""
                             result.stop_reason = "approval"
                             yield StreamEvent(type="step_end", agent=self.name, step=step)
                             break
@@ -1943,6 +1976,49 @@ class Agent:
             finally:
                 if ticket is not None:
                     await asyncio.shield(ledger.settle(ticket, cost))
+
+    async def _pick_depth(self, task: str, run_id: str) -> tuple[str, str, Usage | None]:
+        """The depth for this task: by rule where the rules can tell, else one
+        short call to the cheapest model, else balanced. Returns the depth,
+        why, and what the call cost."""
+        level, why = choose_depth(task)
+        if level is not None:
+            return level, why, None
+        if not (self.mode is not None and self.mode.auto_ask):
+            return "balanced", f"{why}; balanced by default", None
+        from .llm_providers.base import CompletionRequest
+
+        question = (
+            "How much work does this task need? Answer with one word: fast (a "
+            "quick answer or a small change), balanced (some reading or a few "
+            "steps), or deep (thorough research or a long piece of work).\n\n"
+            f"Task: {task[:2000]}")
+        request = CompletionRequest(
+            model=(self.model if self._fixed_provider()
+                   else self.harness.router.pick(tier="fast")[0]),
+            messages=[Message.user(question)], max_tokens=5)
+        try:
+            response = None
+            async for event in self._model_events(request, 0, False, run_id=run_id):
+                if event.type == "step_end" and "response" in event.data:
+                    response = event.data["response"]
+        except (ProviderError, OSError, PermissionDenied) as exc:
+            return "balanced", f"{why}; the model could not be asked ({type(exc).__name__})", None
+        if response is None:  # pragma: no cover - the call always ends with one
+            return "balanced", f"{why}; no answer", None
+        self.harness.guard.record(response.usage, agent=self.name, task="choose depth")
+        said = response.text.strip().casefold()
+        for level in ("fast", "balanced", "deep"):
+            if level in said:
+                return level, f"{why}; the model said {level}", response.usage
+        return "balanced", f"{why}; the model's answer was unclear", response.usage
+
+    def _fixed_provider(self) -> bool:
+        """Is this agent bound to one backend object — its own, or the
+        harness's? Then a model chosen by tier may not be one it can serve,
+        and the agent keeps its own model."""
+        return isinstance(self._provider, Provider) or (
+            self._provider is None and isinstance(self.harness.provider, Provider))
 
     def _provider_for(self, model: str) -> Any:
         """The provider for a fallback model, cached per agent."""

@@ -125,6 +125,32 @@ router would have picked anyway.
 | `chat` steps | 6 | 12 | 20 |
 | `research` steps · sources needed · helpers | 12 · 2 · 0 | 30 · 4 · 3 | 60 · 8 · 6 |
 | `cowork` steps · helpers | 25 · 0 | 60 · 3 | 120 · 8 |
+| spend per run, `chat` · `research` · `cowork` | $0.05 · $0.25 · $0.50 | $0.25 · $1.50 · $3 | $1 · $6 · $15 |
+| time per run, `chat` · `research` · `cowork` | 1 · 5 · 10 min | 3 · 15 · 30 min | 10 · 45 · 90 min |
+
+The spend and time ceilings come with a named depth, so `fast` is cheap as well
+as quick. They fill only the parts of the agent's `budget` it left unset: a
+`Budget(max_usd=2)` keeps its $2. A run that reaches one stops cleanly with
+`stop_reason == "budget"`, like any budget. `modes.research("fast",
+max_usd=0.10)` sets a mode's own. With no depth named, there are none, as
+before.
+
+`depth="auto"` chooses the depth per run, from the task. Rules settle what
+they can: "comprehensive", "thorough" and long briefs are deep; "quickly",
+"briefly" and short questions are fast. Only when the rules cannot tell is
+the cheapest model asked, in one five-token call that is paid for and goes
+through the same rate limits, budget and governance as any call. The run then
+takes that depth's steps, tier, spend and instructions, wherever the agent did
+not set them itself:
+
+```python
+agent = Agent("analyst", mode="research", depth="auto", tools=[search, fetch])
+result = await agent.run("Quickly: what was Q3 revenue?")
+result.depth, result.depth_reason      # ("fast", "asked for 'quickly'")
+```
+
+An agent bound to one provider object keeps its own model whatever the depth,
+since a model picked by tier may not be one that provider serves.
 
 A mode only fills in what you left unset — `Agent(mode="cowork", max_steps=10)`
 takes ten steps, and `model=` is never overridden. To tune a mode itself, build it:
@@ -162,6 +188,11 @@ result.violations   # [] — or what the report still lacks
   one thing across the whole run.
 - With nothing to read with — no tool, no sub-agent — the run fails before the
   first model call, not after a report written from memory.
+- A sentence that gives a figure or a date and cites nothing ("Costs were
+  3.1M.") is sent back with that sentence quoted, so the agent adds `[n]` or
+  removes the figure. A citation anywhere in the sentence covers it. Model
+  names like "Q3" or "GPT-4", list numbering, code and the source list do not
+  count as figures.
 - **Follow-ups keep the ledger.** The next `run()` is a question about the
   same report. It continues the conversation, and `[2]` still means the
   second source. The agent answers from what is recorded where it can,
@@ -3092,6 +3123,23 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   the model was asked once per step.
 - `examples/25_workers.py`.
 
+**Depth: `auto`, spend per depth, and cited figures**
+- `depth="auto"` (for `chat`, `research`, `cowork` and `voice`, given as a
+  string or as `modes.research("auto", ...)`) chooses the depth per run. Rules
+  decide first (`choose_depth`); when they cannot, one five-token call to the
+  cheapest model decides, charged to the run. The run uses that depth's
+  steps, tier, spend ceilings and instructions, except where the agent set
+  them itself. `RunResult.depth` and `RunResult.depth_reason` record the
+  choice; it is kept across approval pauses and job resumes. `Mode.auto_ask`
+  can turn the model call off.
+- A named depth carries spend ceilings (`modes.SPEND`: $0.05–$15 and
+  1–90 minutes per run, by mode and depth). They are filled into the agent's
+  budget where it left them unset. Each mode factory takes `max_usd=` and
+  `max_seconds=`.
+- Research sends back a report with a figure or a date that has no citation,
+  quoting the sentence (`Mode.cite_figures`, `modes.uncited_figures`).
+- `ContextAssembler.build(mode=)` for instructions per run.
+
 **Research follow-ups keep the ledger**
 - Research mode now keeps its conversation, so the next `run()` is a
   follow-up about the same report. Sources keep their numbers, new ones are
@@ -3141,6 +3189,10 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - `agent-harness approvals show` lists each decision with its path and quorum.
 
 ### Changed
+- An agent with a named depth now has that depth's spend and time ceilings
+  unless its budget sets them. A long `deep` run, or a `fast` one on an
+  expensive model, may now stop at its budget where it did not before.
+- Research reports with uncited figures or dates are sent back.
 - Research mode is conversational by default. A research agent run twice now
   treats the second run as a follow-up about the same report. Pass
   `modes.research(follow_ups=False)`, or call `new_session()` between reports,
@@ -4670,12 +4722,12 @@ Fields: instructions, description, model, mode, depth, tier, effort, temperature
 
 ### `Mode`  (class)
 A way of working, resolved at one depth. Build one with `chat()`, `research()` or `cowork()`; `dataclasses.replace` changes a single field.
-Methods: `artifacts(self, output: str, *, agent: str, workspace: Any = None, before: dict[str, tuple[int, int]] | None = None) -> list[Artifact]`, `close(self, output: str, notebook: Notebook | None) -> str`, `feedback(problems: Iterable[str]) -> str`, `holds(self, tool: Tool, notebook: Notebook | None) -> str`, `prompt(self, tool_names: Iterable[str] = ()) -> str`, `tools(self, workspace: Any = None, *, durable: bool = False) -> list[Tool]`, `unmet(self, output: str, notebook: Notebook | None) -> list[str]`
+Methods: `artifacts(self, output: str, *, agent: str, workspace: Any = None, before: dict[str, tuple[int, int]] | None = None) -> list[Artifact]`, `at(self, depth: str) -> Mode`, `close(self, output: str, notebook: Notebook | None) -> str`, `feedback(problems: Iterable[str]) -> str`, `holds(self, tool: Tool, notebook: Notebook | None) -> str`, `prompt(self, tool_names: Iterable[str] = ()) -> str`, `tools(self, workspace: Any = None, *, durable: bool = False) -> list[Tool]`, `unmet(self, output: str, notebook: Notebook | None) -> list[str]`
 Properties: keeps_notebook
 
 ### `modes`  (module)
 Modes: what kind of work an agent does, and how hard it works at it.
-Functions: `chat(depth: str | None = None, *, max_steps: int | None = None) -> Mode`, `research(depth: str | None = None, *, min_sources: int | None = None, verify_sources: bool = True, helpers: int | None = None, max_steps: int | None = None, report: str = report.md, follow_ups: bool = True) -> Mode`, `cowork(depth: str | None = None, *, ask: Asker | None = None, documents: bool = True, python: bool = False, helpers: int | None = None, max_steps: int | None = None, max_questions: int = 5, ask_timeout: float | None = None, as...)`, `voice(depth: str | None = None, *, max_steps: int | None = None) -> Mode`, `resolve_mode(mode: str | Mode | None, depth: str | None = None) -> Mode | None`, `register_mode(name: str, factory: Callable[..., Mode]) -> None`, `citations(text: str) -> set[int]`
+Functions: `chat(depth: str | None = None, *, max_steps: int | None = None, max_usd: float | None = None, max_seconds: float | None = None) -> Mode`, `research(depth: str | None = None, *, min_sources: int | None = None, verify_sources: bool = True, helpers: int | None = None, max_steps: int | None = None, report: str = report.md, follow_ups: bool = True, max_usd: float | None...)`, `cowork(depth: str | None = None, *, ask: Asker | None = None, documents: bool = True, python: bool = False, helpers: int | None = None, max_steps: int | None = None, max_questions: int = 5, ask_timeout: float | None = None, as...)`, `voice(depth: str | None = None, *, max_steps: int | None = None, max_usd: float | None = None, max_seconds: float | None = None) -> Mode`, `resolve_mode(mode: str | Mode | None, depth: str | None = None) -> Mode | None`, `register_mode(name: str, factory: Callable[..., Mode]) -> None`, `citations(text: str) -> set[int]`, `choose_depth(task: str) -> tuple[str | None, str]`, `uncited_figures(text: str) -> list[str]`, `depth_budget(budget: Any, mode: Mode | None) -> Any`
 
 ## Sub-agents
 
@@ -5270,7 +5322,7 @@ A grader that asks a model. Use it last — it costs money and it can be wrong.
 
 ### `ContextAssembler`  (class)
 Builds the system prompt. Stable parts first, so prompt caching works.
-Methods: `build(self, *, query: str = , tool_names: Iterable[str] = (), output_contract: str = ) -> str`
+Methods: `build(self, *, query: str = , tool_names: Iterable[str] = (), output_contract: str = , mode: str | None = None) -> str`
 
 ### `ContextCompactor`  (class)
 Summarise · evict · pin — keeps the window under budget, pairing intact.
@@ -5295,7 +5347,7 @@ Fields: message, stop_reason, usage, model, provider, latency_ms, raw
 ### `RunResult`  (class)
 The one object a caller gets back from `agent.run()`.
 Properties: cost_usd, ok
-Fields: output, data, agent, messages, usage, steps, stop_reason, tool_calls, artifacts, session_id, run_id, trace_id, error, budget_exceeded, approval, spend, violations, children, mode, depth, todos, sources, sandbox_id, handoffs
+Fields: output, data, agent, messages, usage, steps, stop_reason, tool_calls, artifacts, session_id, run_id, trace_id, error, budget_exceeded, approval, spend, violations, children, mode, depth, depth_reason, todos, sources, sandbox_id
 
 ### `StreamEvent`  (class)
 One beat of a streaming run: a token, a tool call, a step boundary.

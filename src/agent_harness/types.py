@@ -483,6 +483,8 @@ class RunResult(BaseModel):
     #: The mode the agent ran in, and what that mode kept while it worked.
     mode: str = ""
     depth: str = ""
+    #: Why this depth, when the mode chose it for the task (`depth="auto"`).
+    depth_reason: str = ""
     todos: list[Todo] = Field(default_factory=list)
     sources: list[Source] = Field(default_factory=list)
     #: The sandbox the run worked in, if it worked in one. With `session_id`,
