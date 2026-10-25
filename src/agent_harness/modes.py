@@ -12,6 +12,7 @@ a way of working laid over that loop:
 - **research** — a report someone can check. The agent plans the questions,
   records every source it relies on in a ledger, and cites by number. A citation
   to something it never recorded, or a source it never actually read, is refused.
+  A follow-up question keeps the same ledger and the same numbers.
 - **cowork** — a task handed over and carried through. The agent keeps a todo
   list, works in a workspace, may ask you a question, spins up helpers for the
   parts that can run side by side, and hands back the files it produced.
@@ -814,7 +815,8 @@ def chat(depth: str | None = None, *, max_steps: int | None = None) -> Mode:
 
 def research(depth: str | None = None, *, min_sources: int | None = None,
              verify_sources: bool = True, helpers: int | None = None,
-             max_steps: int | None = None, report: str = "report.md") -> Mode:
+             max_steps: int | None = None, report: str = "report.md",
+             follow_ups: bool = True) -> Mode:
     """A cited report: plan the questions, read, record sources, cite by number.
 
     Args:
@@ -825,6 +827,9 @@ def research(depth: str | None = None, *, min_sources: int | None = None,
         helpers: how many specialists it may spin up to read in parallel.
         max_steps: the step ceiling, if the depth's own is not right.
         report: the artefact the finished report is kept as; "" keeps none.
+        follow_ups: the next run is a follow-up about the same report — the
+            same conversation, the same numbered sources. `agent.new_session()`
+            starts a new report. False: every run is a report of its own.
     """
     level, tier = _depth(depth)
     table = {"fast": (12, 2, 0), "balanced": (30, 4, 3), "deep": (60, 8, 6)}
@@ -836,7 +841,7 @@ def research(depth: str | None = None, *, min_sources: int | None = None,
         max_steps=max_steps or steps,
         helpers=parallel if helpers is None else helpers,
         todos=True, sources=True, min_sources=need, verify_sources=verify_sources,
-        report=report,
+        report=report, conversational=follow_ups,
         opening=("You are doing research. The deliverable is a report someone else "
                  "can check, so every claim in it has to lead back to something you "
                  "read."),
@@ -859,6 +864,11 @@ def research(depth: str | None = None, *, min_sources: int | None = None,
                  "date or a quotation without one."),
             ("", "Where sources disagree, say so and cite both. Where you found "
                  "nothing, say that — do not fill the gap."),
+            ("", "A follow-up question is about the same report: the sources "
+                 "already recorded in this conversation keep their numbers. Answer "
+                 "from them where they hold the answer, cite them by the same "
+                 "numbers, and read and record only what is new — do not start "
+                 "the research again."),
         ),
         closing=("Write the report itself: the answer first, then the evidence for "
                  "it. Do not add a list of sources at the end — it is appended from "

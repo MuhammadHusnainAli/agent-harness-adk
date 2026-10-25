@@ -1300,6 +1300,19 @@ class Agent:
                     carried.questions = 0
                     carried.plan_confirmed = False      # a new task, a new plan
                     carried.tracking = profile.sources and profile.verify_sources
+                    if carried.tracking:
+                        # What earlier turns read is in the conversation, not in
+                        # the notebook kept with it: read back in, so a source
+                        # read then can still be recorded now.
+                        own = {t.name for t in self.tools if "mode" in t.tags}
+                        for message in session_obj.messages:
+                            for block in message.content:
+                                if isinstance(block, ToolResultBlock) and not block.is_error:
+                                    carried.saw(str(block.content))
+                                elif (isinstance(block, ToolUseBlock)
+                                      and block.name not in own):
+                                    carried.saw(json.dumps(block.input, default=str,
+                                                           ensure_ascii=False))
                 if carried is not None and bool(carried.ledger) == bool(profile.sources):
                     # Taking the conversation over is taking the work over: the
                     # same todo list, the same numbered sources.

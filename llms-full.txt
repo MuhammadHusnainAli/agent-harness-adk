@@ -162,6 +162,14 @@ result.violations   # [] — or what the report still lacks
   one thing across the whole run.
 - With nothing to read with — no tool, no sub-agent — the run fails before the
   first model call, not after a report written from memory.
+- **Follow-ups keep the ledger.** The next `run()` is a question about the
+  same report. It continues the conversation, and `[2]` still means the
+  second source. The agent answers from what is recorded where it can,
+  reads and records only what is new (numbered on from the last), and the
+  answer's source list is built from the same ledger. A source that an
+  earlier turn read but did not record can still be recorded. `agent.new_session()`
+  starts a new report. `modes.research(follow_ups=False)` makes every run a
+  report of its own, as before.
 
 **Cowork** is the long one. Give it a folder and a task:
 
@@ -3084,6 +3092,16 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   the model was asked once per step.
 - `examples/25_workers.py`.
 
+**Research follow-ups keep the ledger**
+- Research mode now keeps its conversation, so the next `run()` is a
+  follow-up about the same report. Sources keep their numbers, new ones are
+  numbered on from them, and the answer cites and lists from the same ledger.
+  The agent is told to answer from what is recorded and read only what is new.
+- What earlier turns read is read back into the source check, so a source seen
+  then can be recorded in a follow-up.
+- `modes.research(follow_ups=False)` gives the previous behaviour: every run is
+  a report of its own. `agent.new_session()` starts a new report.
+
 **Cowork confirms its plan first — `modes.cowork(confirm_plan=True)`**
 - The first todo list of each run is put to the person through the `ask`
   handler, or as a stored question when there is none (`agent.answer(id,
@@ -3121,6 +3139,12 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   `approved_by`.
 - `Agent.call_tool(pausable=, approval=, call_id=)`.
 - `agent-harness approvals show` lists each decision with its path and quorum.
+
+### Changed
+- Research mode is conversational by default. A research agent run twice now
+  treats the second run as a follow-up about the same report. Pass
+  `modes.research(follow_ups=False)`, or call `new_session()` between reports,
+  to keep them apart.
 
 ### Fixed
 - `FileSessionStore`: two processes that loaded the same version of a session
@@ -4651,7 +4675,7 @@ Properties: keeps_notebook
 
 ### `modes`  (module)
 Modes: what kind of work an agent does, and how hard it works at it.
-Functions: `chat(depth: str | None = None, *, max_steps: int | None = None) -> Mode`, `research(depth: str | None = None, *, min_sources: int | None = None, verify_sources: bool = True, helpers: int | None = None, max_steps: int | None = None, report: str = report.md) -> Mode`, `cowork(depth: str | None = None, *, ask: Asker | None = None, documents: bool = True, python: bool = False, helpers: int | None = None, max_steps: int | None = None, max_questions: int = 5, ask_timeout: float | None = None, as...)`, `voice(depth: str | None = None, *, max_steps: int | None = None) -> Mode`, `resolve_mode(mode: str | Mode | None, depth: str | None = None) -> Mode | None`, `register_mode(name: str, factory: Callable[..., Mode]) -> None`, `citations(text: str) -> set[int]`
+Functions: `chat(depth: str | None = None, *, max_steps: int | None = None) -> Mode`, `research(depth: str | None = None, *, min_sources: int | None = None, verify_sources: bool = True, helpers: int | None = None, max_steps: int | None = None, report: str = report.md, follow_ups: bool = True) -> Mode`, `cowork(depth: str | None = None, *, ask: Asker | None = None, documents: bool = True, python: bool = False, helpers: int | None = None, max_steps: int | None = None, max_questions: int = 5, ask_timeout: float | None = None, as...)`, `voice(depth: str | None = None, *, max_steps: int | None = None) -> Mode`, `resolve_mode(mode: str | Mode | None, depth: str | None = None) -> Mode | None`, `register_mode(name: str, factory: Callable[..., Mode]) -> None`, `citations(text: str) -> set[int]`
 
 ## Sub-agents
 

@@ -150,6 +150,14 @@ result.violations   # [] — or what the report still lacks
   one thing across the whole run.
 - With nothing to read with — no tool, no sub-agent — the run fails before the
   first model call, not after a report written from memory.
+- **Follow-ups keep the ledger.** The next `run()` is a question about the
+  same report. It continues the conversation, and `[2]` still means the
+  second source. The agent answers from what is recorded where it can,
+  reads and records only what is new (numbered on from the last), and the
+  answer's source list is built from the same ledger. A source that an
+  earlier turn read but did not record can still be recorded. `agent.new_session()`
+  starts a new report. `modes.research(follow_ups=False)` makes every run a
+  report of its own, as before.
 
 **Cowork** is the long one. Give it a folder and a task:
 

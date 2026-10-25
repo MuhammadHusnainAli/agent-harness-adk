@@ -86,6 +86,16 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   the model was asked once per step.
 - `examples/25_workers.py`.
 
+**Research follow-ups keep the ledger**
+- Research mode now keeps its conversation, so the next `run()` is a
+  follow-up about the same report. Sources keep their numbers, new ones are
+  numbered on from them, and the answer cites and lists from the same ledger.
+  The agent is told to answer from what is recorded and read only what is new.
+- What earlier turns read is read back into the source check, so a source seen
+  then can be recorded in a follow-up.
+- `modes.research(follow_ups=False)` gives the previous behaviour: every run is
+  a report of its own. `agent.new_session()` starts a new report.
+
 **Cowork confirms its plan first — `modes.cowork(confirm_plan=True)`**
 - The first todo list of each run is put to the person through the `ask`
   handler, or as a stored question when there is none (`agent.answer(id,
@@ -123,6 +133,12 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   `approved_by`.
 - `Agent.call_tool(pausable=, approval=, call_id=)`.
 - `agent-harness approvals show` lists each decision with its path and quorum.
+
+### Changed
+- Research mode is conversational by default. A research agent run twice now
+  treats the second run as a follow-up about the same report. Pass
+  `modes.research(follow_ups=False)`, or call `new_session()` between reports,
+  to keep them apart.
 
 ### Fixed
 - `FileSessionStore`: two processes that loaded the same version of a session

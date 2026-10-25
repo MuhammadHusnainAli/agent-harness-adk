@@ -76,10 +76,10 @@ async def test_questions_are_counted_per_turn(tmp_path):
 
 
 async def test_a_run_that_is_not_a_conversation_starts_clean(tmp_path):
-    # Research keeps no thread: each run is its own report, with its own ledger.
+    # Research without follow-ups keeps no thread: each run is its own report.
     harness = Harness.testing(FakeProvider(["First.", "Second."]))
     agent = Agent("analyst", harness=harness, memory=False,
-                  mode=modes.research("fast", min_sources=0))
+                  mode=modes.research("fast", min_sources=0, follow_ups=False))
     await agent.run("One question.")
     log = agent._log
     log.metadata["notebook"] = Notebook(ledger=True).dump()
