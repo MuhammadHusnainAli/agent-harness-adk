@@ -2438,6 +2438,44 @@ of your own works too. `JobQueue(store, lease=, max_attempts=, retry_delay=)`
 tunes it. A worker given `lambda job: build_agent(job)` instead of a mapping
 builds an agent per job, for example for a per-user trace.
 
+### On a timetable
+
+```python
+await reporter.schedule("Write the daily summary.",
+                        cron="0 9 * * 1-5", timezone="Europe/London",
+                        budget=Budget(max_usd=0.50), max_total_usd=20)
+await harness.schedules.add("billing", "Close the month.",
+                            rrule="FREQ=MONTHLY;BYDAY=-1FR;BYHOUR=17;BYMINUTE=0")
+await harness.schedules.add("ops", "Rotate the keys.", at=datetime(2026, 12, 1, 9, tzinfo=UTC))
+```
+
+A schedule is a record in the session database. It runs nothing itself:
+when due, it is queued as an ordinary job and the workers run it. Every
+worker also looks at the schedules while it waits for work (`tick=` seconds,
+one by default). A schedule is fired by a write the store refuses to a second
+taker, so any number of workers, in any number of processes, fire it once.
+
+- **When.** `cron=` takes five fields with lists, ranges, steps, names and
+  `@daily`. `rrule=` takes an RFC 5545 rule (FREQ, INTERVAL, COUNT, UNTIL,
+  BYMONTH, BYMONTHDAY, BYDAY with `-1FR` ordinals, BYHOUR, BYMINUTE,
+  BYSECOND, BYSETPOS, WKST, and an optional DTSTART line). `at=` is one time.
+  Both are parsed in the library and worked out on the wall clock of
+  `timezone=`. On the night the clocks go forward a skipped time does not run;
+  on the night they go back a doubled time runs once.
+  `schedule.upcoming(5)` shows the next times.
+- **Missed** (every worker was down): `missed="run_once"` (default) runs once
+  for everything missed, `"skip"` runs none of it, and `"run_all"` runs each
+  (up to 100). A run up to `grace` seconds late (300) is on time.
+- **Overlap** (due while its last run is still queued or running):
+  `overlap="skip"` (default) skips this one, `"allow"` runs both, and
+  `"replace"` cancels the last.
+- **Budget.** `budget=` is each run's ceiling, the stricter of it and the
+  agent's own. `max_total_usd=` is the schedule's lifetime cap: once its runs
+  have cost that, it stops and `stopped` says why.
+  `max_runs=` and `end=` end it too.
+- `pause`, `resume` (from now, without running what it missed while paused),
+  `run_now`, `delete`, `list`, and `history` for each schedule.
+
 A run that pauses for [approval](#approvals-that-outlive-the-process) finishes
 its job with `result["approval"]` set. A task is text; attachments are not
 queued. `examples/25_workers.py` kills a worker mid-run and lets a second

@@ -2450,6 +2450,44 @@ of your own works too. `JobQueue(store, lease=, max_attempts=, retry_delay=)`
 tunes it. A worker given `lambda job: build_agent(job)` instead of a mapping
 builds an agent per job, for example for a per-user trace.
 
+### On a timetable
+
+```python
+await reporter.schedule("Write the daily summary.",
+                        cron="0 9 * * 1-5", timezone="Europe/London",
+                        budget=Budget(max_usd=0.50), max_total_usd=20)
+await harness.schedules.add("billing", "Close the month.",
+                            rrule="FREQ=MONTHLY;BYDAY=-1FR;BYHOUR=17;BYMINUTE=0")
+await harness.schedules.add("ops", "Rotate the keys.", at=datetime(2026, 12, 1, 9, tzinfo=UTC))
+```
+
+A schedule is a record in the session database. It runs nothing itself:
+when due, it is queued as an ordinary job and the workers run it. Every
+worker also looks at the schedules while it waits for work (`tick=` seconds,
+one by default). A schedule is fired by a write the store refuses to a second
+taker, so any number of workers, in any number of processes, fire it once.
+
+- **When.** `cron=` takes five fields with lists, ranges, steps, names and
+  `@daily`. `rrule=` takes an RFC 5545 rule (FREQ, INTERVAL, COUNT, UNTIL,
+  BYMONTH, BYMONTHDAY, BYDAY with `-1FR` ordinals, BYHOUR, BYMINUTE,
+  BYSECOND, BYSETPOS, WKST, and an optional DTSTART line). `at=` is one time.
+  Both are parsed in the library and worked out on the wall clock of
+  `timezone=`. On the night the clocks go forward a skipped time does not run;
+  on the night they go back a doubled time runs once.
+  `schedule.upcoming(5)` shows the next times.
+- **Missed** (every worker was down): `missed="run_once"` (default) runs once
+  for everything missed, `"skip"` runs none of it, and `"run_all"` runs each
+  (up to 100). A run up to `grace` seconds late (300) is on time.
+- **Overlap** (due while its last run is still queued or running):
+  `overlap="skip"` (default) skips this one, `"allow"` runs both, and
+  `"replace"` cancels the last.
+- **Budget.** `budget=` is each run's ceiling, the stricter of it and the
+  agent's own. `max_total_usd=` is the schedule's lifetime cap: once its runs
+  have cost that, it stops and `stopped` says why.
+  `max_runs=` and `end=` end it too.
+- `pause`, `resume` (from now, without running what it missed while paused),
+  `run_now`, `delete`, `list`, and `history` for each schedule.
+
 A run that pauses for [approval](#approvals-that-outlive-the-process) finishes
 its job with `result["approval"]` set. A task is text; attachments are not
 queued. `examples/25_workers.py` kills a worker mid-run and lets a second
@@ -3122,6 +3160,27 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   PostgreSQL 17. In each case steps 1–2 ran once, step 3's tool ran twice, and
   the model was asked once per step.
 - `examples/25_workers.py`.
+
+**Schedules — cron, RRULE and one-time runs, fired into the job queue**
+- `harness.schedules.add(agent, task, cron= | rrule= | at=, timezone=, ...)`
+  and `agent.schedule(task, ...)`. Schedules are kept in the session database
+  (`SessionScheduleStore`). When due they are queued as jobs (`metadata["schedule"]`),
+  and the workers run them.
+- `runtime.recurrence`: `Cron` (five fields, names, steps, `@daily`, the
+  standard OR of day-of-month and day-of-week) and `RRule` (RFC 5545:
+  FREQ, INTERVAL, COUNT, UNTIL, BYMONTH, BYMONTHDAY, BYDAY with ordinals,
+  BYHOUR, BYMINUTE, BYSECOND, BYSETPOS, WKST, DTSTART with TZID). Both are
+  worked out on the wall clock of an IANA time zone with `zoneinfo`; no new
+  dependency.
+- `missed="skip" | "run_once" | "run_all"` with `grace=`;
+  `overlap="skip" | "allow" | "replace"`; `budget=` per run (merged, stricter
+  wins, with the agent's) and `max_total_usd=` for the schedule's life;
+  `max_runs=` and `end=`. `pause`, `resume`, `run_now`, `upcoming`, `history`.
+- `Worker(tick=)`: workers fire due schedules as they wait for work. Firing is
+  a compare-and-set write, so five processes ticking together queue one job
+  (tested).
+- `Job.budget` and `JobQueue.submit(budget=)`: a queued run may carry its own
+  ceilings.
 
 **Depth: `auto`, spend per depth, and cited figures**
 - `depth="auto"` (for `chat`, `research`, `cowork` and `voice`, given as a
@@ -4679,13 +4738,13 @@ For answers to common questions about this code of conduct, see the FAQ at
 
 ### `Agent`  (class)
 One accountable agent: a model, a prompt, its tools, and its sub-agents.
-Methods: `add_handoff(self, entry: Any) -> Handoff`, `add_skill(self, skill: Skill | str) -> Skill`, `add_subagent(self, entry: Any) -> Agent`, `add_tool(self, item: Tool | Callable[..., Any]) -> Tool`, `answer(self, approval: Any, text: str, *, by: str | None = None, call: str | None = None, **kwargs: Any) -> RunResult`, `as_tool(self, name: str | None = None, description: str | None = None, *, cacheable: bool = False) -> Tool`, `call_tool(self, name: str, args: dict[str, Any] | None = None, *, run_id: str = , step: int = 0, guard: BudgetGuard | None = None, result: RunResult | None = None, call_id: str | None = None, pausable: bool = False, approval: Any...)`, `close_session(self, summary: str | None = None) -> str`, `handoff_agent(self, name: str) -> Agent | None`, `new_session(self) -> None`, `produce(self, name: str, content: str, **kw: Any) -> Artifact`, `resume(self, session: str, *, sandbox_id: str | None = None) -> Session`, `resume_approval(self, approval: Any, **kwargs: Any) -> RunResult`, `run(self, task: str | Message, *, version: str | None = None, **kwargs: Any) -> RunResult`, `run_sync(self, task: str | Message, **kwargs: Any) -> RunResult`, `stream(self, task: str | Message, *, version: str | None = None, **kwargs: Any) -> AsyncIterator[StreamEvent]`, `stream_approval(self, approval: Any, **kwargs: Any) -> AsyncIterator[StreamEvent]`, `submit(self, task: str, *, session_id: str | None = None, **kwargs: Any) -> Any`, `use(self, version: str) -> Agent`, `version_spec(self, version: str | None = None) -> AgentVersion | None`
+Methods: `add_handoff(self, entry: Any) -> Handoff`, `add_skill(self, skill: Skill | str) -> Skill`, `add_subagent(self, entry: Any) -> Agent`, `add_tool(self, item: Tool | Callable[..., Any]) -> Tool`, `answer(self, approval: Any, text: str, *, by: str | None = None, call: str | None = None, **kwargs: Any) -> RunResult`, `as_tool(self, name: str | None = None, description: str | None = None, *, cacheable: bool = False) -> Tool`, `call_tool(self, name: str, args: dict[str, Any] | None = None, *, run_id: str = , step: int = 0, guard: BudgetGuard | None = None, result: RunResult | None = None, call_id: str | None = None, pausable: bool = False, approval: Any...)`, `close_session(self, summary: str | None = None) -> str`, `handoff_agent(self, name: str) -> Agent | None`, `new_session(self) -> None`, `produce(self, name: str, content: str, **kw: Any) -> Artifact`, `resume(self, session: str, *, sandbox_id: str | None = None) -> Session`, `resume_approval(self, approval: Any, **kwargs: Any) -> RunResult`, `run(self, task: str | Message, *, version: str | None = None, **kwargs: Any) -> RunResult`, `run_sync(self, task: str | Message, **kwargs: Any) -> RunResult`, `schedule(self, task: str, **when: Any) -> Any`, `stream(self, task: str | Message, *, version: str | None = None, **kwargs: Any) -> AsyncIterator[StreamEvent]`, `stream_approval(self, approval: Any, **kwargs: Any) -> AsyncIterator[StreamEvent]`, `submit(self, task: str, *, session_id: str | None = None, **kwargs: Any) -> Any`, `use(self, version: str) -> Agent`, `version_spec(self, version: str | None = None) -> AgentVersion | None`
 Properties: available_versions, content_guardrails, conversational, depth, factory, handoffs, provider, runtime_agents_remaining, subagents, version
 
 ### `Harness`  (class)
 Shared runtime services. Everything has a working default.
 Methods: `aclose(self) -> None`, `adopt(self, provider: Any) -> Any`, `local(root: str | Path = .harness, *, trace: bool = True, **kwargs: Any) -> Harness`, `on(url: str, **kwargs: Any) -> Harness`, `report(self) -> dict[str, Any]`, `reset_budget(self, budget: Budget | None = None) -> BudgetGuard`, `stop(self, reason: str = , *, mode: str = drain, requested_by: str = human) -> Any`, `testing(provider: Provider | None = None, **kwargs: Any) -> Harness`
-Properties: compiler, guard, ledger, rate, replayer
+Properties: compiler, guard, ledger, rate, replayer, schedules
 
 ### `Orchestrator`  (class)
 Owns the goal, the plan, the budget and the answer.
@@ -5480,7 +5539,7 @@ An MCP server misbehaved.
 
 ## Also exported
 
-`Handoff`, `HandoffRecord`, `OpenAICompatibleProvider`, `OpenRouterProvider`, `GroqProvider`, `TogetherProvider`, `DeepSeekProvider`, `MistralProvider`, `XAIProvider`, `FireworksProvider`, `CerebrasProvider`, `OllamaProvider`, `LMStudioProvider`, `VLLMProvider`, `list_llm_providers`, `describe_llm_provider`, `check_llm_provider`, `ping_llm_provider`, `ProviderSpec`, `ProviderField`, `ProviderCheck`, `ParameterPlan`, `validate_parameters`, `RetryPolicy`, `RetryEvent`, `CircuitBreaker`, `MCPAgentServer`, `Governance`, `AgentIdentity`, `Approvals`, `Approval`, `ApprovalCall`, `ApprovalStore`, `MemoryApprovalStore`, `FileApprovalStore`, `SessionApprovalStore`, `ApprovalError`, `QuotaExceededError`, `AuthenticationError`, `InvalidRequestError`, `ModelNotFoundError`, `ContextWindowExceededError`, `ProviderTimeoutError`, `ProviderConnectionError`, `ProviderUnavailableError`, `WorkflowError`, `Workflow`, `WorkflowSpec`, `WorkflowResult`, `WorkflowEvent`, `StepResult`, `A2AServer`, `A2AClient`, `RemoteAgent`, `A2AError`, `OpenAPIToolkit`, `openapi_tools`, `WebSearch`, `make_search_tool`, `KnowledgeBase`, `vector_store`, `SharedState`, `MemorySharedState`, `SQLSharedState`, `RedisSharedState`, `SharedBudget`, `SharedWindow`, `SharedCircuitBreaker`, `shared_state`, `Job`, `JobQueue`, `Worker`, `JobStore`, `MemoryJobStore`, `SQLJobStore`, `RedisJobStore`, `job_store`, `JobError`, `VectorRecord`, `VectorHit`, `VectorStoreError`, `ImageGenerator`, `image_tools`, `GeneratedImage`, `Browser`, `browser_tools`, `computer_tool`, `Computer`, `BrowserComputer`, `DesktopComputer`
+`Handoff`, `HandoffRecord`, `OpenAICompatibleProvider`, `OpenRouterProvider`, `GroqProvider`, `TogetherProvider`, `DeepSeekProvider`, `MistralProvider`, `XAIProvider`, `FireworksProvider`, `CerebrasProvider`, `OllamaProvider`, `LMStudioProvider`, `VLLMProvider`, `list_llm_providers`, `describe_llm_provider`, `check_llm_provider`, `ping_llm_provider`, `ProviderSpec`, `ProviderField`, `ProviderCheck`, `ParameterPlan`, `validate_parameters`, `RetryPolicy`, `RetryEvent`, `CircuitBreaker`, `MCPAgentServer`, `Governance`, `AgentIdentity`, `Approvals`, `Approval`, `ApprovalCall`, `ApprovalStore`, `MemoryApprovalStore`, `FileApprovalStore`, `SessionApprovalStore`, `ApprovalError`, `QuotaExceededError`, `AuthenticationError`, `InvalidRequestError`, `ModelNotFoundError`, `ContextWindowExceededError`, `ProviderTimeoutError`, `ProviderConnectionError`, `ProviderUnavailableError`, `WorkflowError`, `Workflow`, `WorkflowSpec`, `WorkflowResult`, `WorkflowEvent`, `StepResult`, `A2AServer`, `A2AClient`, `RemoteAgent`, `A2AError`, `OpenAPIToolkit`, `openapi_tools`, `WebSearch`, `make_search_tool`, `KnowledgeBase`, `vector_store`, `SharedState`, `MemorySharedState`, `SQLSharedState`, `RedisSharedState`, `SharedBudget`, `SharedWindow`, `SharedCircuitBreaker`, `shared_state`, `Job`, `JobQueue`, `Worker`, `JobStore`, `MemoryJobStore`, `SQLJobStore`, `RedisJobStore`, `job_store`, `JobError`, `Schedule`, `Schedules`, `ScheduleError`, `Cron`, `RRule`, `VectorRecord`, `VectorHit`, `VectorStoreError`, `ImageGenerator`, `image_tools`, `GeneratedImage`, `Browser`, `browser_tools`, `computer_tool`, `Computer`, `BrowserComputer`, `DesktopComputer`
 
 ---
 

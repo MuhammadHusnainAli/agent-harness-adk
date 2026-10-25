@@ -86,6 +86,27 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   the model was asked once per step.
 - `examples/25_workers.py`.
 
+**Schedules — cron, RRULE and one-time runs, fired into the job queue**
+- `harness.schedules.add(agent, task, cron= | rrule= | at=, timezone=, ...)`
+  and `agent.schedule(task, ...)`. Schedules are kept in the session database
+  (`SessionScheduleStore`). When due they are queued as jobs (`metadata["schedule"]`),
+  and the workers run them.
+- `runtime.recurrence`: `Cron` (five fields, names, steps, `@daily`, the
+  standard OR of day-of-month and day-of-week) and `RRule` (RFC 5545:
+  FREQ, INTERVAL, COUNT, UNTIL, BYMONTH, BYMONTHDAY, BYDAY with ordinals,
+  BYHOUR, BYMINUTE, BYSECOND, BYSETPOS, WKST, DTSTART with TZID). Both are
+  worked out on the wall clock of an IANA time zone with `zoneinfo`; no new
+  dependency.
+- `missed="skip" | "run_once" | "run_all"` with `grace=`;
+  `overlap="skip" | "allow" | "replace"`; `budget=` per run (merged, stricter
+  wins, with the agent's) and `max_total_usd=` for the schedule's life;
+  `max_runs=` and `end=`. `pause`, `resume`, `run_now`, `upcoming`, `history`.
+- `Worker(tick=)`: workers fire due schedules as they wait for work. Firing is
+  a compare-and-set write, so five processes ticking together queue one job
+  (tested).
+- `Job.budget` and `JobQueue.submit(budget=)`: a queued run may carry its own
+  ceilings.
+
 **Depth: `auto`, spend per depth, and cited figures**
 - `depth="auto"` (for `chat`, `research`, `cowork` and `voice`, given as a
   string or as `modes.research("auto", ...)`) chooses the depth per run. Rules

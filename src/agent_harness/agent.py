@@ -700,6 +700,20 @@ class Agent:
             tenant_id=self.trace.tenant_id if self.trace is not None else None,
             **kwargs)
 
+    async def schedule(self, task: str, **when: Any) -> Any:
+        """Run this agent on a timetable — `cron=`, `rrule=` or `at=` — for
+        whoever its trace names. Queued as a job each time it is due; workers
+        run it. Options: everything `harness.schedules.add` takes.
+
+            await reporter.schedule("Write the daily summary.",
+                                    cron="0 9 * * 1-5", timezone="Europe/London")
+        """
+        return await self.harness.schedules.add(
+            self.name, task,
+            user_id=self.trace.user_id if self.trace is not None else None,
+            tenant_id=self.trace.tenant_id if self.trace is not None else None,
+            **when)
+
     async def answer(self, approval: Any, text: str, *, by: str | None = None,
                      call: str | None = None, **kwargs: Any) -> RunResult:
         """Answer the question a run stopped on, and carry the run on.

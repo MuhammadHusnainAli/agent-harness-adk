@@ -282,7 +282,10 @@ _LAZY = {"MCPServer": "mcp", "MCPClient": "mcp", "MCPManager": "mcp",
          "Job": "runtime.jobs", "JobQueue": "runtime.jobs", "Worker": "runtime.jobs",
          "JobStore": "runtime.jobs", "MemoryJobStore": "runtime.jobs",
          "SQLJobStore": "runtime.jobs", "RedisJobStore": "runtime.jobs",
-         "job_store": "runtime.jobs"}
+         "job_store": "runtime.jobs",
+         "Schedule": "runtime.schedules", "Schedules": "runtime.schedules",
+         "ScheduleError": "runtime.schedules", "Cron": "runtime.recurrence",
+         "RRule": "runtime.recurrence"}
 
 
 def __getattr__(name: str):
@@ -576,6 +579,11 @@ __all__ = [
     "RedisJobStore",
     "job_store",
     "JobError",
+    "Schedule",
+    "Schedules",
+    "ScheduleError",
+    "Cron",
+    "RRule",
     "VectorStore",
     "VectorRecord",
     "VectorHit",

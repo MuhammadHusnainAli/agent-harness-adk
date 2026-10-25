@@ -104,6 +104,7 @@ class Harness:
     _guard: BudgetGuard | None = field(default=None, repr=False)
     _rate: RateGuard | None = field(default=None, repr=False)
     _ledger: Any = field(default=None, repr=False)
+    _schedules: Any = field(default=None, repr=False)
 
     def __post_init__(self) -> None:
         # A connection string is as good as a store: "postgresql://…",
@@ -157,6 +158,8 @@ class Harness:
                     self.sessions if self.jobs is True else self.jobs))
             if self.jobs.audit is None:
                 self.jobs.audit = self.audit.record
+            # Workers fire the schedules kept beside the jobs as they wait.
+            _ = self.schedules
         else:
             self.jobs = None
         if self.governance is not None:
@@ -195,6 +198,22 @@ class Harness:
                                         key=f"{self.shared_scope}:budget",
                                         period=self.budget_period)
         return self._ledger
+
+    @property
+    def schedules(self) -> Any:
+        """Runs on a timetable — cron, RRULE or one time — kept where the
+        sessions are and queued on `jobs` when due. Workers fire them."""
+        if self.jobs is None:
+            raise ConfigurationError(
+                "schedules run through the job queue — pass jobs=True (or a store) "
+                "to the Harness")
+        if self._schedules is None:
+            from .runtime.schedules import Schedules, SessionScheduleStore
+
+            self._schedules = Schedules(SessionScheduleStore(self.sessions), self.jobs,
+                                        audit=self.audit.record)
+            self.jobs.schedules = self._schedules
+        return self._schedules
 
     def adopt(self, provider: Any) -> Any:
         """Give a provider the shared circuit breaker for its endpoint, so its

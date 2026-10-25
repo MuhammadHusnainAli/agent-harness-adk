@@ -94,6 +94,9 @@ class Job(BaseModel):
     #: How many times a worker has started it. A worker that died counts.
     attempts: int = 0
     max_attempts: int = 3
+    #: Ceilings for this run (a `Budget`, as data) — a schedule's, say. They
+    #: sit under the harness's own, which still applies.
+    budget: dict[str, Any] | None = None
     created: float = Field(default_factory=time.time)
     updated: float = Field(default_factory=time.time)
     #: Not before this — a delayed job, or one waiting to be tried again.
@@ -548,6 +551,9 @@ class JobQueue:
         self.max_attempts = max(1, max_attempts)
         self.retry_delay = retry_delay
         self.audit = audit
+        #: Schedules whose runs come to this queue (`Schedules`). Workers fire
+        #: them as they wait for work.
+        self.schedules: Any = None
 
     def _note(self, actor: str, action: str, job: Job, decision: str,
               **detail: Any) -> None:
@@ -563,7 +569,8 @@ class JobQueue:
     async def submit(self, agent: str, task: str, *, session_id: str | None = None,
                      user_id: str | None = None, tenant_id: str | None = None,
                      delay: float = 0.0, max_attempts: int | None = None,
-                     metadata: dict[str, Any] | None = None) -> Job:
+                     metadata: dict[str, Any] | None = None,
+                     budget: Any = None) -> Job:
         """Queue a run of `agent` on `task`. A `session_id` continues that
         conversation; without one the run starts a new one."""
         if not str(agent).strip() or not str(task).strip():
@@ -573,6 +580,8 @@ class JobQueue:
                   available_at=now + max(0.0, delay),
                   max_attempts=max_attempts or self.max_attempts,
                   metadata=dict(metadata or {}),
+                  budget=(budget.model_dump(exclude_none=True)
+                          if hasattr(budget, "model_dump") else budget),
                   **({"session_id": session_id} if session_id else {}))
         saved = await self.store.create(job)
         self._note(user_id or "caller", "job_submitted", saved, "queued")
@@ -792,11 +801,13 @@ class Worker:
     ``heartbeat``    seconds between lease renewals; a third of the lease by
                      default
     ``poll``         seconds to wait for work when there is none
+    ``tick``         seconds between looks at the queue's schedules, to queue
+                     the runs that are due; 0 leaves schedules to someone else
     """
 
     def __init__(self, queue: JobQueue, agents: AgentSource, *, name: str | None = None,
                  concurrency: int = 1, heartbeat: float | None = None,
-                 poll: float = 1.0) -> None:
+                 poll: float = 1.0, tick: float = 1.0) -> None:
         self.queue = queue
         self.agents = agents
         self.name = name or f"{socket.gethostname()}:{os.getpid()}:{new_id('w')[-6:]}"
@@ -806,6 +817,8 @@ class Worker:
         self._running: dict[str, asyncio.Task[Any]] = {}
         self._stopping = asyncio.Event()
         self.finished = 0
+        self.tick_every = tick
+        self._ticked = 0.0
 
     def _names(self) -> Any:
         return set(self.agents) if isinstance(self.agents, Mapping) else None
@@ -831,6 +844,7 @@ class Worker:
         while not self._stopping.is_set():
             if max_jobs is not None and self.finished >= max_jobs:
                 break
+            await self.tick()
             if len(self._running) < self.concurrency:
                 job = await self.queue.claim(self.name, agents=self._names())
                 if job is not None:
@@ -848,6 +862,21 @@ class Worker:
                     extra.cancel()
         if self._running:
             await asyncio.gather(*self._running.values(), return_exceptions=True)
+
+    async def tick(self) -> list[Job]:
+        """Queue the scheduled runs that are due — at most every `tick`
+        seconds. Every worker does it; each run is queued once."""
+        schedules = getattr(self.queue, "schedules", None)
+        if schedules is None or not self.tick_every:
+            return []
+        now = time.monotonic()
+        if now - self._ticked < self.tick_every:
+            return []
+        self._ticked = now
+        try:
+            return await schedules.tick()
+        except Exception:  # noqa: BLE001 - a bad schedule must not stop the worker
+            return []
 
     async def stop(self, *, release: bool = True) -> None:
         """Stop taking runs. With `release`, runs in progress are given back to
@@ -940,6 +969,19 @@ class Worker:
 
         options: dict[str, Any] = {"session": session, "run_id": job.run_id,
                                    "_durable": keep}
+        if job.budget:
+            from .budget import Budget, BudgetGuard
+
+            # The job's ceilings and the agent's own, the stricter of each,
+            # under the harness's.
+            mine = agent.budget.model_dump(exclude_none=True) if agent.budget else {}
+            merged = dict(mine)
+            for key, value in job.budget.items():
+                held = mine.get(key)
+                merged[key] = (min(held, value) if isinstance(held, (int, float))
+                               and isinstance(value, (int, float))
+                               and not isinstance(value, bool) else value)
+            options["guard"] = BudgetGuard(Budget(**merged), parent=agent.harness.guard)
         if point:
             from ..modes import Notebook
 
