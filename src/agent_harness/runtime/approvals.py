@@ -26,6 +26,16 @@ reviewer's reason, and the agent carries on from there.
 A record is resumed once. The claim is taken before the tool runs, in a write
 the store refuses to a second taker, so two workers that both see an approval
 cannot both make the refund.
+
+A question works the same way. An agent in a mode that may ask (`ask_user`),
+with nobody in the process to answer, stops at the question and stores it:
+
+    result.stop_reason            # "approval" — waiting for an answer
+    result.approval.questions[0].question     # "PDF or Word?"
+    result = await agent.answer(result.approval.id, "Word")   # any process, any time
+
+The answer is checked against the options the agent offered. A question nobody
+answers in time is resumed with the mode's default answer.
 """
 
 from __future__ import annotations
@@ -54,6 +64,7 @@ __all__ = [
     "MemoryApprovalStore",
     "FileApprovalStore",
     "SessionApprovalStore",
+    "match_option",
 ]
 
 ApprovalStatus = Literal["pending", "approved", "denied", "expired", "resuming",
@@ -61,7 +72,7 @@ ApprovalStatus = Literal["pending", "approved", "denied", "expired", "resuming",
 
 
 class ApprovalCall(BaseModel):
-    """One tool call waiting for a person."""
+    """One tool call — or one question — waiting for a person."""
 
     #: The id the model gave the call. What `approve(..., call=…)` names.
     id: str
@@ -74,11 +85,37 @@ class ApprovalCall(BaseModel):
     by: str = ""
     note: str = ""
     decided: float | None = None
+    #: "question" when the agent asked the person something (`ask_user`). It is
+    #: answered with `Approvals.answer`, not approved.
+    kind: Literal["tool", "question"] = "tool"
+    question: str = ""
+    options: list[str] = Field(default_factory=list)
+    #: May the answer be something other than one of the options?
+    allow_other: bool = False
+    #: What the agent is told if nobody answers in time.
+    default: str = ""
+    answer: str = ""
 
     def describe(self) -> str:
+        if self.kind == "question":
+            offered = f" ({' / '.join(self.options)})" if self.options else ""
+            return f"{self.question}{offered}"
         args = ", ".join(f"{k}={json.dumps(v, default=str, ensure_ascii=False)}"
                          for k, v in self.args.items())
         return f"{self.tool}({args})"
+
+
+def match_option(text: str, options: list[str]) -> str | None:
+    """The option an answer names: its text in any case, or its number. None
+    when there are no options, or the answer names none of them."""
+    given = " ".join(str(text or "").split()).rstrip(".")
+    folded = given.casefold()
+    for option in options:
+        if " ".join(option.split()).casefold() == folded:
+            return option
+    if given.isdigit() and 1 <= int(given) <= len(options):
+        return options[int(given) - 1]
+    return None
 
 
 class Approval(BaseModel):
@@ -123,6 +160,10 @@ class Approval(BaseModel):
         return [c for c in self.calls if c.status == "pending"]
 
     @property
+    def questions(self) -> list[ApprovalCall]:
+        return [c for c in self.calls if c.kind == "question"]
+
+    @property
     def expired(self) -> bool:
         return (self.status == "pending" and self.expires is not None
                 and time.time() >= self.expires)
@@ -135,8 +176,11 @@ class Approval(BaseModel):
 
     def describe(self) -> str:
         """One line for a person deciding: who wants to do what."""
-        what = "; ".join(c.describe() for c in self.calls)
-        return f"{self.agent} wants to run {what}"
+        tools = "; ".join(c.describe() for c in self.calls if c.kind == "tool")
+        asks = "; ".join(c.describe() for c in self.questions)
+        parts = ([f"wants to run {tools}"] if tools else []) + (
+            [f"asks: {asks}"] if asks else [])
+        return f"{self.agent} {' and '.join(parts)}"
 
     def summary(self) -> dict[str, Any]:
         """Everything but the conversation — what a list of approvals shows."""
@@ -559,6 +603,12 @@ class Approvals:
                     "separation of duties: a request cannot be approved by the "
                     "person it was made for")
             targets = [c for c in record.waiting if call in (None, c.id)]
+            if yes and any(c.kind == "question" for c in targets):
+                if call is not None or all(c.kind == "question" for c in targets):
+                    raise ApprovalError(
+                        f"approval {record.id} waits on a question — answer it "
+                        "with answer(), or deny it to leave it unanswered")
+                targets = [c for c in targets if c.kind == "tool"]
             if not targets:
                 raise ApprovalError(
                     f"approval {record.id} has no waiting call {call!r}")
@@ -572,6 +622,52 @@ class Approvals:
         self._note(by, "approval_decided", decided, "approve" if yes else "deny",
                    note=note[:200], call=call or "all")
         return decided
+
+    async def answer(self, approval_id: str, text: str, *, by: str,
+                     call: str | None = None) -> Approval:
+        """Answer a question the agent asked. With several waiting, name one.
+
+        Where the agent offered options, the answer must be one of them — its
+        text, in any case, or its number — unless it allowed another answer.
+        The person the run is for may always answer: it was asked of them.
+        """
+        if not str(by or "").strip():
+            raise ApprovalError("an answer is given by someone — pass by=")
+        given = " ".join(str(text or "").split())
+        if not given:
+            raise ApprovalError("an answer cannot be empty")
+
+        def reply(record: Approval) -> Any:
+            if record.expired:
+                raise ApprovalError(f"approval {record.id} expired without an answer")
+            if record.status != "pending":
+                raise ApprovalError(f"approval {record.id} is already {record.status}")
+            asked = [c for c in record.waiting if c.kind == "question"]
+            if call is not None:
+                asked = [c for c in asked if c.id == call]
+            if not asked:
+                raise ApprovalError(f"approval {record.id} has no waiting question"
+                                    + (f" {call!r}" if call else ""))
+            if len(asked) > 1:
+                raise ApprovalError(
+                    f"approval {record.id} waits on {len(asked)} questions — name "
+                    "one with call=: " + ", ".join(c.id for c in asked))
+            item = asked[0]
+            chosen = match_option(given, item.options)
+            if chosen is None:
+                if item.options and not item.allow_other:
+                    raise ApprovalError(
+                        f"{given!r} is not one of the options: "
+                        + ", ".join(f"{n}. {o}" for n, o in enumerate(item.options, 1)))
+                chosen = given
+            item.status, item.answer = "approved", chosen
+            item.by, item.decided = by, time.time()
+            record._settle()
+            return None
+
+        answered = await self.store.change(approval_id, reply)
+        self._note(by, "question_answered", answered, "answer", call=call or "")
+        return answered
 
     async def expire(self) -> list[Approval]:
         """Mark every unanswered request that is past its time. Returns them —

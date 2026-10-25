@@ -31,6 +31,7 @@ takes ten steps. To tune a mode itself, build it:
 
 from __future__ import annotations
 
+import asyncio
 import inspect
 import re
 from collections.abc import Callable, Iterable
@@ -53,6 +54,7 @@ __all__ = [
     "resolve_mode",
     "register_mode",
     "citations",
+    "AskPending",
 ]
 
 DEPTHS: tuple[str, ...] = ("fast", "balanced", "deep")
@@ -80,6 +82,24 @@ _MAX_FILE_CHARS = 400_000
 _MAX_FILES = 200
 
 Asker = Callable[[str, list[str]], Any]
+
+#: How many times an in-process asker is asked again when its answer is not one
+#: of the options.
+_ASK_ATTEMPTS = 2
+
+
+@dataclass(frozen=True)
+class AskPending:
+    """What `ask_user` returns when nobody in this process can answer: the run
+    stops at this step, and the question is stored as an approval."""
+
+    question: str
+    options: tuple[str, ...] = ()
+    allow_other: bool = False
+    default: str = ""
+
+    def __str__(self) -> str:
+        return "Waiting for an answer."
 
 
 # ---------------------------------------------------------------------------
@@ -260,6 +280,14 @@ class Mode:
     #: Answers `ask_user`. Without one the agent has no way to ask, and is told so.
     ask: Asker | None = field(default=None, compare=False)
     max_questions: int = 5
+    #: Works for a person who may be asked things. With no `ask`, a harness that
+    #: keeps approvals stores the question and the run waits for the answer.
+    asks: bool = False
+    #: Seconds to wait for an answer. In process, the asker is given up on; a
+    #: stored question expires. Either way the agent gets `ask_default`.
+    ask_timeout: float | None = None
+    #: The answer when none came in time. "" tells the agent to assume.
+    ask_default: str = ""
     documents: bool = False
     python: bool = False
     #: Files written in the workspace during a run come back as artefacts.
@@ -285,6 +313,8 @@ class Mode:
         if not 0 <= self.helpers <= 100:
             raise ConfigurationError(
                 f"{self.name}: helpers must be between 0 and 100 — got {self.helpers}")
+        if self.ask_timeout is not None and self.ask_timeout <= 0:
+            raise ConfigurationError(f"{self.name}: ask_timeout must be positive")
         if self.min_sources < 0 or self.retries < 0:
             raise ConfigurationError(
                 f"{self.name}: min_sources and retries cannot be negative")
@@ -312,13 +342,15 @@ class Mode:
         return "\n\n".join(p for p in (self.opening, body, self.closing) if p)
 
     # ---- the tools a mode adds ---------------------------------------------
-    def tools(self, workspace: Any = None) -> list[Tool]:
+    def tools(self, workspace: Any = None, *, durable: bool = False) -> list[Tool]:
+        """The tools this mode adds. `durable`: the harness keeps approvals, so
+        a question with nobody here to answer can be stored and answered later."""
         built: list[Tool] = []
         if self.todos:
             built.append(_todo_tool())
         if self.sources:
             built.append(_source_tool(self))
-        if self.ask is not None:
+        if self.ask is not None or (durable and self.asks):
             built.append(_ask_tool(self))
         if workspace is not None and self.documents:
             from .toolkits.documents import make_document_tool
@@ -528,24 +560,71 @@ def _source_tool(mode: Mode) -> Tool:
     )
 
 
+def _no_answer(mode: Mode) -> str:
+    if mode.ask_default:
+        return (f"No answer came in time. Go ahead with the default: "
+                f"{mode.ask_default}")
+    return "(no answer) — make the reasonable assumption and say what you assumed."
+
+
+async def _put(mode: Mode, question: str, options: list[str]) -> str | None:
+    """Ask the in-process asker once. None if it did not answer in time."""
+    assert mode.ask is not None
+    if mode.ask_timeout is None:
+        answer = mode.ask(question, options)
+        if inspect.isawaitable(answer):
+            answer = await answer
+        return str(answer or "").strip()
+    try:
+        if inspect.iscoroutinefunction(mode.ask):
+            answer = await asyncio.wait_for(mode.ask(question, options),
+                                            mode.ask_timeout)
+        else:
+            # A sync asker (input(), say) cannot be interrupted: it is waited
+            # for in a thread, and left behind if it overruns.
+            answer = await asyncio.wait_for(
+                asyncio.to_thread(mode.ask, question, options), mode.ask_timeout)
+            if inspect.isawaitable(answer):
+                answer = await asyncio.wait_for(answer, mode.ask_timeout)
+    except asyncio.TimeoutError:
+        return None
+    return str(answer or "").strip()
+
+
 def _ask_tool(mode: Mode) -> Tool:
+    from .runtime.approvals import match_option
+
     async def ask_user(question: str, options: list[str] | None = None,
-                       ctx: ToolContext | None = None) -> str:
+                       allow_other: bool = False,
+                       ctx: ToolContext | None = None) -> Any:
         notebook = _notebook(ctx, "ask_user")
-        if not str(question).strip():
+        question = str(question).strip()
+        if not question:
             raise ToolError("there is no question to ask", tool="ask_user")
+        offered = [" ".join(str(o).split()) for o in options or [] if str(o).strip()]
         if notebook.questions >= mode.max_questions:
             return (f"You have asked {mode.max_questions} questions, which is the "
                     "limit for one run. Decide this one yourself and say what you "
                     "assumed.")
+        if mode.ask is None:
+            if not (ctx is not None and ctx.state.get("pausable")):
+                return ("There is nobody to ask right now. Make the reasonable "
+                        "assumption and say what you assumed.")
+            notebook.questions += 1
+            # Nobody here to answer: the run stops, and the question is stored.
+            return AskPending(question, tuple(offered), allow_other, mode.ask_default)
         notebook.questions += 1
-        assert mode.ask is not None
-        answer = mode.ask(question, list(options or []))
-        if inspect.isawaitable(answer):
-            answer = await answer
-        answer = str(answer or "").strip()
-        return answer or ("(no answer) — make the reasonable assumption and say "
-                          "what you assumed.")
+        for _ in range(_ASK_ATTEMPTS):
+            answer = await _put(mode, question, offered)
+            if not answer:
+                return _no_answer(mode)
+            if not offered or allow_other:
+                return match_option(answer, offered) or answer
+            chosen = match_option(answer, offered)
+            if chosen is not None:
+                return chosen
+        return (f"The answer {answer!r} is not one of the options offered "
+                f"({', '.join(offered)}). " + _no_answer(mode))
 
     return Tool(
         ask_user,
@@ -563,7 +642,11 @@ def _ask_tool(mode: Mode) -> Tool:
                              "description": "One clear question, with the context "
                                             "needed to answer it."},
                 "options": {"type": "array", "items": {"type": "string"},
-                            "description": "The choices, if there are only a few."},
+                            "description": "The choices, if there are only a few. "
+                                           "The answer will be one of them."},
+                "allow_other": {"type": "boolean",
+                                "description": "Accept an answer that is not one "
+                                               "of the options."},
             },
             "required": ["question"],
         },
@@ -708,20 +791,25 @@ def research(depth: str | None = None, *, min_sources: int | None = None,
 def cowork(depth: str | None = None, *, ask: Asker | None = None,
            documents: bool = True, python: bool = False,
            helpers: int | None = None, max_steps: int | None = None,
-           max_questions: int = 5) -> Mode:
+           max_questions: int = 5, ask_timeout: float | None = None,
+           ask_default: str = "") -> Mode:
     """A task handed over and carried through: a plan, a workspace, files back.
 
     Args:
         depth: `fast` (a short task, alone), `balanced`, or `deep` (a long task,
             with helpers working in parallel).
         ask: `ask(question, options)` — sync or async — answers the agent's
-            questions. Without it the agent cannot ask, and is told to assume.
+            questions. Without it, on a harness that keeps approvals, a
+            question stops the run until `agent.answer(id, text)`; on one
+            that does not, the agent cannot ask and is told to assume.
         documents: give it `parse_document` for PDFs, DOCX, CSV and the rest.
         python: give it `run_python` in the workspace. Every run asks for
             approval, so the harness needs an approver.
         helpers: how many specialists it may spin up to work in parallel.
         max_steps: the step ceiling, if the depth's own is not right.
         max_questions: how many times it may ask in one run.
+        ask_timeout: seconds to wait for an answer before going on without one.
+        ask_default: the answer it goes on with then; "" means it assumes.
     """
     level, tier = _depth(depth)
     table = {"fast": (25, 0), "balanced": (60, 3), "deep": (120, 8)}
@@ -732,7 +820,8 @@ def cowork(depth: str | None = None, *, ask: Asker | None = None,
         max_steps=max_steps or steps,
         helpers=parallel if helpers is None else helpers,
         workspace=True, conversational=True, todos=True,
-        ask=ask, max_questions=max_questions, documents=documents, python=python,
+        ask=ask, asks=True, max_questions=max_questions, ask_timeout=ask_timeout,
+        ask_default=ask_default, documents=documents, python=python,
         collect_files=True,
         opening=("You are working alongside a person on a task they have handed "
                  "over. Carry it through to a finished result — do not hand back a "

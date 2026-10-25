@@ -6,6 +6,25 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+### Added
+
+**`ask_user` that outlives the process**
+- A cowork agent with no `ask` handler, on a harness that keeps approvals, stops
+  at `ask_user`. The question is stored as an approval (`ApprovalCall.kind ==
+  "question"`, with `question`, `options`, `allow_other`, `default` and
+  `answer`; `Approval.questions`).
+- `agent.answer(id, text, by=, call=)` stores the answer and resumes the run
+  from the step it stopped in. `Approvals.answer(...)` only stores the answer.
+  `approve` refuses a question; `deny` leaves it unanswered.
+- Answers are checked against the options the agent offered, by text in any
+  case or by number (`match_option`). An in-process handler is asked again
+  once. The model may pass `allow_other=true` to accept a free answer.
+- `modes.cowork(ask_timeout=, ask_default=)`: an in-process handler is given up
+  on, and a stored question expires. Either way the agent goes on with the
+  default answer, or is told to assume. `Mode.asks` marks a mode whose questions
+  may be stored.
+- `agent-harness approvals answer ID --text … --by …`.
+
 ## [0.2.0] — 2026-10-05
 
 ### Added

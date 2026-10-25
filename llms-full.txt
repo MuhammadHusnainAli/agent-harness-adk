@@ -180,8 +180,16 @@ result.artifacts    # every file created or changed in the workspace, with its p
 - `todo_write` is the plan, and it is binding: the run may not finish while an
   item is pending or in progress. Dropping one means marking it `skipped` with a
   note saying why.
-- Without an `ask` handler there is no `ask_user` tool, and the agent is told to
-  make the reasonable assumption and say what it assumed.
+- Without an `ask` handler, on a harness that keeps
+  [approvals](#approvals-that-outlive-the-process), a question stops the run and
+  is stored; `agent.answer(id, "Word")` carries it on later, from any process.
+  With neither there is no `ask_user` tool, and the agent is told to make the
+  reasonable assumption and say what it assumed.
+- Where the agent offers options, the answer must be one of them (its text in
+  any case, or its number) unless it allowed another. An in-process handler
+  that answers something else is asked again once.
+  `ask_timeout=` gives up waiting, and `ask_default=` is the answer the agent
+  goes on with then.
 - `python=True` adds `run_python` in the workspace. On this machine it asks for
   approval on every call, like the shell — a mode never loosens the permission
   gate. Give it a [sandbox](#sandboxes-somewhere-else-to-work) and it has a shell
@@ -2211,6 +2219,26 @@ The run picks up in the step it stopped in. What that means, exactly:
   neither list it nor resume it. `self_approval=False` stops that user
   approving their own.
 
+A question works the same way. A cowork agent with no `ask` handler, on a
+harness that keeps approvals, stops at `ask_user` and the question is stored:
+
+```python
+result = await agent.run("Write up the quarter.")
+result.output             # "Waiting for an answer: writer asks: Which format? (PDF / Word)."
+result.approval.questions[0].options      # ["PDF", "Word"]
+
+result = await agent.answer(result.approval.id, "word")    # later, any process
+```
+
+`agent.answer` stores the answer and resumes the run. The answer is checked
+against the options and saved as the option's own text ("Word"). An answer that
+names no option is refused, unless the agent allowed another. The model sees it
+as the result of the `ask_user` call it made, and is not asked again.
+`approvals.answer(id, text, by=)` only stores the answer, and `deny` leaves the
+question unanswered. A question still unanswered after `modes.cowork(
+ask_timeout=…)` seconds expires, and resuming it gives the agent
+`ask_default`.
+
 Where it is kept is where the chats are: `approvals=True` uses the session
 database (PostgreSQL, MySQL, SQLite, MongoDB, Redis, DynamoDB, a storage
 account), `Harness.local()` a directory, `Harness.on(url)` turns it on by
@@ -2221,6 +2249,7 @@ for how long. From the shell:
 ```bash
 agent-harness approvals --state .harness                     # what is waiting
 agent-harness approvals approve apr_9f2c --by maria --note "checked"
+agent-harness approvals answer apr_7d1e --text Word --by ada
 agent-harness approvals resume apr_9f2c --tools              # with the run's own options
 ```
 
@@ -2817,6 +2846,25 @@ All notable changes to this project are documented here. The format follows
 adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
+
+### Added
+
+**`ask_user` that outlives the process**
+- A cowork agent with no `ask` handler, on a harness that keeps approvals, stops
+  at `ask_user`. The question is stored as an approval (`ApprovalCall.kind ==
+  "question"`, with `question`, `options`, `allow_other`, `default` and
+  `answer`; `Approval.questions`).
+- `agent.answer(id, text, by=, call=)` stores the answer and resumes the run
+  from the step it stopped in. `Approvals.answer(...)` only stores the answer.
+  `approve` refuses a question; `deny` leaves it unanswered.
+- Answers are checked against the options the agent offered, by text in any
+  case or by number (`match_option`). An in-process handler is asked again
+  once. The model may pass `allow_other=true` to accept a free answer.
+- `modes.cowork(ask_timeout=, ask_default=)`: an in-process handler is given up
+  on, and a stored question expires. Either way the agent goes on with the
+  default answer, or is told to assume. `Mode.asks` marks a mode whose questions
+  may be stored.
+- `agent-harness approvals answer ID --text … --by …`.
 
 ## [0.2.0] — 2026-10-05
 
@@ -4289,7 +4337,7 @@ For answers to common questions about this code of conduct, see the FAQ at
 
 ### `Agent`  (class)
 One accountable agent: a model, a prompt, its tools, and its sub-agents.
-Methods: `add_handoff(self, entry: Any) -> Handoff`, `add_skill(self, skill: Skill | str) -> Skill`, `add_subagent(self, entry: Any) -> Agent`, `add_tool(self, item: Tool | Callable[..., Any]) -> Tool`, `as_tool(self, name: str | None = None, description: str | None = None, *, cacheable: bool = False) -> Tool`, `call_tool(self, name: str, args: dict[str, Any] | None = None, *, run_id: str = , step: int = 0, guard: BudgetGuard | None = None, result: RunResult | None = None) -> ToolOutcome`, `close_session(self, summary: str | None = None) -> str`, `handoff_agent(self, name: str) -> Agent | None`, `new_session(self) -> None`, `produce(self, name: str, content: str, **kw: Any) -> Artifact`, `resume(self, session: str, *, sandbox_id: str | None = None) -> Session`, `resume_approval(self, approval: Any, **kwargs: Any) -> RunResult`, `run(self, task: str | Message, *, version: str | None = None, **kwargs: Any) -> RunResult`, `run_sync(self, task: str | Message, **kwargs: Any) -> RunResult`, `stream(self, task: str | Message, *, version: str | None = None, **kwargs: Any) -> AsyncIterator[StreamEvent]`, `stream_approval(self, approval: Any, **kwargs: Any) -> AsyncIterator[StreamEvent]`, `use(self, version: str) -> Agent`, `version_spec(self, version: str | None = None) -> AgentVersion | None`
+Methods: `add_handoff(self, entry: Any) -> Handoff`, `add_skill(self, skill: Skill | str) -> Skill`, `add_subagent(self, entry: Any) -> Agent`, `add_tool(self, item: Tool | Callable[..., Any]) -> Tool`, `answer(self, approval: Any, text: str, *, by: str | None = None, call: str | None = None, **kwargs: Any) -> RunResult`, `as_tool(self, name: str | None = None, description: str | None = None, *, cacheable: bool = False) -> Tool`, `call_tool(self, name: str, args: dict[str, Any] | None = None, *, run_id: str = , step: int = 0, guard: BudgetGuard | None = None, result: RunResult | None = None) -> ToolOutcome`, `close_session(self, summary: str | None = None) -> str`, `handoff_agent(self, name: str) -> Agent | None`, `new_session(self) -> None`, `produce(self, name: str, content: str, **kw: Any) -> Artifact`, `resume(self, session: str, *, sandbox_id: str | None = None) -> Session`, `resume_approval(self, approval: Any, **kwargs: Any) -> RunResult`, `run(self, task: str | Message, *, version: str | None = None, **kwargs: Any) -> RunResult`, `run_sync(self, task: str | Message, **kwargs: Any) -> RunResult`, `stream(self, task: str | Message, *, version: str | None = None, **kwargs: Any) -> AsyncIterator[StreamEvent]`, `stream_approval(self, approval: Any, **kwargs: Any) -> AsyncIterator[StreamEvent]`, `use(self, version: str) -> Agent`, `version_spec(self, version: str | None = None) -> AgentVersion | None`
 Properties: available_versions, content_guardrails, conversational, depth, factory, handoffs, provider, runtime_agents_remaining, subagents, version
 
 ### `Harness`  (class)
@@ -4332,12 +4380,12 @@ Fields: instructions, description, model, mode, depth, tier, effort, temperature
 
 ### `Mode`  (class)
 A way of working, resolved at one depth. Build one with `chat()`, `research()` or `cowork()`; `dataclasses.replace` changes a single field.
-Methods: `artifacts(self, output: str, *, agent: str, workspace: Any = None, before: dict[str, tuple[int, int]] | None = None) -> list[Artifact]`, `close(self, output: str, notebook: Notebook | None) -> str`, `feedback(problems: Iterable[str]) -> str`, `prompt(self, tool_names: Iterable[str] = ()) -> str`, `tools(self, workspace: Any = None) -> list[Tool]`, `unmet(self, output: str, notebook: Notebook | None) -> list[str]`
+Methods: `artifacts(self, output: str, *, agent: str, workspace: Any = None, before: dict[str, tuple[int, int]] | None = None) -> list[Artifact]`, `close(self, output: str, notebook: Notebook | None) -> str`, `feedback(problems: Iterable[str]) -> str`, `prompt(self, tool_names: Iterable[str] = ()) -> str`, `tools(self, workspace: Any = None, *, durable: bool = False) -> list[Tool]`, `unmet(self, output: str, notebook: Notebook | None) -> list[str]`
 Properties: keeps_notebook
 
 ### `modes`  (module)
 Modes: what kind of work an agent does, and how hard it works at it.
-Functions: `chat(depth: str | None = None, *, max_steps: int | None = None) -> Mode`, `research(depth: str | None = None, *, min_sources: int | None = None, verify_sources: bool = True, helpers: int | None = None, max_steps: int | None = None, report: str = report.md) -> Mode`, `cowork(depth: str | None = None, *, ask: Asker | None = None, documents: bool = True, python: bool = False, helpers: int | None = None, max_steps: int | None = None, max_questions: int = 5) -> Mode`, `voice(depth: str | None = None, *, max_steps: int | None = None) -> Mode`, `resolve_mode(mode: str | Mode | None, depth: str | None = None) -> Mode | None`, `register_mode(name: str, factory: Callable[..., Mode]) -> None`, `citations(text: str) -> set[int]`
+Functions: `chat(depth: str | None = None, *, max_steps: int | None = None) -> Mode`, `research(depth: str | None = None, *, min_sources: int | None = None, verify_sources: bool = True, helpers: int | None = None, max_steps: int | None = None, report: str = report.md) -> Mode`, `cowork(depth: str | None = None, *, ask: Asker | None = None, documents: bool = True, python: bool = False, helpers: int | None = None, max_steps: int | None = None, max_questions: int = 5, ask_timeout: float | None = None, as...)`, `voice(depth: str | None = None, *, max_steps: int | None = None) -> Mode`, `resolve_mode(mode: str | Mode | None, depth: str | None = None) -> Mode | None`, `register_mode(name: str, factory: Callable[..., Mode]) -> None`, `citations(text: str) -> set[int]`
 
 ## Sub-agents
 

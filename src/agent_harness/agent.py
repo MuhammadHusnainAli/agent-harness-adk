@@ -22,6 +22,7 @@ from pydantic import BaseModel, ValidationError
 from .attachments import prepare_attachments
 from .context import ContextAssembler, ContextCompactor, close_open_tool_calls
 from .errors import (
+    ApprovalError,
     AuthenticationError,
     BudgetExceeded,
     ConfigurationError,
@@ -47,7 +48,7 @@ from .llm_providers.base import CompletionRequest, Provider
 from .llm_providers.parameters import GENERATION_PARAMETERS, validate_parameters
 from .memory.manager import MemoryManager
 from .memory.trace import Trace
-from .modes import LEAD, Mode, Notebook, resolve_mode
+from .modes import LEAD, AskPending, Mode, Notebook, resolve_mode
 from .prompts import Prompt
 from .runtime.budget import Budget, BudgetGuard
 from .runtime.checkpoints import Checkpoint
@@ -481,7 +482,8 @@ class Agent:
         if self.workspace is not None:
             self.tools.extend(self.workspace.tools())
         if profile is not None:
-            self.tools.extend(profile.tools(self.workspace))
+            self.tools.extend(profile.tools(
+                self.workspace, durable=self.harness.approvals is not None))
         #: The conversation a chat or cowork agent carries from one run to the next.
         self._thread: Session | None = None
         #: Set by `resume()`: follow that conversation, whatever the mode.
@@ -651,6 +653,35 @@ class Agent:
         """`resume_approval`, as a stream of events."""
         return self._resumed(approval, token_stream=True, **kwargs)
 
+    async def answer(self, approval: Any, text: str, *, by: str | None = None,
+                     call: str | None = None, **kwargs: Any) -> RunResult:
+        """Answer the question a run stopped on, and carry the run on.
+
+            result = await agent.run("Write up the quarter.")
+            result.approval.questions[0].question    # "PDF or Word?"
+            ...                                      # later, any process
+            result = await agent.answer(result.approval.id, "Word")
+
+        The answer must be one of the options the agent offered — its text or
+        its number — unless it allowed another. `by` defaults to the person
+        the run is for. Raises `ApprovalError` as `resume_approval` does.
+        """
+        desk = self.harness.approvals
+        if desk is None:
+            raise ConfigurationError(
+                f"{self.name}: this harness keeps no approvals — pass approvals=True "
+                "(or a store) to the Harness that the run was paused on")
+        approval_id = getattr(approval, "id", approval)
+        user = self.trace.user_id if self.trace is not None else None
+        tenant = self.trace.tenant_id if self.trace is not None else None
+        record = await desk.get(approval_id)
+        if not record.owned_by(user, tenant) or record.agent != self.name:
+            # Held to the same rule as resuming, before anything is written.
+            raise ApprovalError(f"no approval {approval_id!r}")
+        await desk.answer(approval_id, text, by=by or user or record.user_id or "user",
+                          call=call)
+        return await self.resume_approval(approval_id, **kwargs)
+
     async def _resumed(self, approval: Any, *, token_stream: bool,
                        **kwargs: Any) -> AsyncIterator[StreamEvent]:
         desk = self.harness.approvals
@@ -713,11 +744,12 @@ class Agent:
                     "sources": [s.model_dump(mode="json") for s in notebook.sources],
                     "evidence": list(notebook._evidence), "ledger": notebook.ledger,
                     "tracking": notebook.tracking, "questions": notebook.questions}
-        return Approval(
+        record = Approval(
             run_id=run_id, agent=self.name, user_id=session.user_id,
             tenant_id=session.tenant_id, task=task, model=model or "", step=step,
             calls=[ApprovalCall(id=o.call_id, tool=o.name, args=o.pending["args"],
-                                reason=o.pending["reason"])
+                                reason=o.pending["reason"],
+                                **o.pending.get("question", {}))
                    for o in outcomes if o.pending],
             done=[{"id": o.call_id, "name": o.name, "content": o.content,
                    "is_error": o.is_error,
@@ -725,6 +757,10 @@ class Agent:
                              if getattr(m, "type", "") == "image"]}
                   for o in outcomes if not o.pending],
             messages=[m.model_copy(deep=True) for m in history], notebook=kept)
+        if record.questions and self.mode is not None and self.mode.ask_timeout:
+            # Unanswered by then, the agent goes on with the default answer.
+            record.expires = record.created + self.mode.ask_timeout
+        return record
 
     async def _rejoin(self, session: Session, sandbox_id: str | None) -> str:
         """Put this agent back in the sandbox its conversation was using.
@@ -1576,7 +1612,10 @@ class Agent:
 
                 if result.stop_reason == "approval":
                     result.output = self.content_guardrails.check(
-                        last_text or f"Waiting for approval: {paused.describe()}.",
+                        last_text or (
+                            f"Waiting for an answer: {paused.describe()}."
+                            if all(c.kind == "question" for c in paused.calls)
+                            else f"Waiting for approval: {paused.describe()}."),
                         where="output", label=self.name)
                 elif result.stop_reason != "handoff":
                     if profile is not None and self.output_type is None:
@@ -1882,6 +1921,25 @@ class Agent:
                     media=[ImageBlock(**m) for m in held.get("media") or []
                            if isinstance(m, dict) and m.get("type") == "image"])
             verdict = decided.get(call.id)
+            if verdict is not None and verdict.kind == "question":
+                # Asked before the pause, answered (or not) since. Not asked again.
+                if verdict.status == "approved":
+                    content = verdict.answer
+                elif verdict.status == "denied":
+                    content = (f"{verdict.by} chose not to answer"
+                               + (f": {verdict.note}" if verdict.note else "")
+                               + ". Make the reasonable assumption and say what "
+                               "you assumed.")
+                elif verdict.default:
+                    content = ("No answer came in time. Go ahead with the default: "
+                               f"{verdict.default}")
+                else:
+                    content = ("(no answer) — make the reasonable assumption and "
+                               "say what you assumed.")
+                self.harness.audit.record(self.name, "question", target=call.name,
+                                          decision=verdict.status, run_id=run_id,
+                                          approval=approval.id, by=verdict.by)
+                return ToolOutcome(call_id=call.id, name=call.name, content=content)
             if verdict is not None and verdict.status != "approved":
                 why = (f"declined by {verdict.by}"
                        + (f": {verdict.note}" if verdict.note else "")
@@ -2008,6 +2066,20 @@ class Agent:
             guard.tool_call()
             started = time.perf_counter()
             outcome = await entry.run(call.id, args, ctx)
+            if isinstance(outcome.value, AskPending):
+                # A question nobody here can answer: the run stops on it.
+                asked = outcome.value
+                harness.audit.record(self.name, "question", target=call.name,
+                                     decision="pending", run_id=run_id,
+                                     question=asked.question[:200])
+                return ToolOutcome(
+                    call_id=call.id, name=call.name, content="Waiting for an answer.",
+                    pending={"reason": "a question for the person", "args": args,
+                             "question": {"kind": "question",
+                                          "question": asked.question,
+                                          "options": list(asked.options),
+                                          "allow_other": asked.allow_other,
+                                          "default": asked.default}})
             harness.health.record(call.name, (time.perf_counter() - started) * 1000,
                                   kind="tool", ok=not outcome.is_error,
                                   error=outcome.content if outcome.is_error else "")

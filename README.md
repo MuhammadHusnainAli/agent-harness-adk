@@ -168,8 +168,16 @@ result.artifacts    # every file created or changed in the workspace, with its p
 - `todo_write` is the plan, and it is binding: the run may not finish while an
   item is pending or in progress. Dropping one means marking it `skipped` with a
   note saying why.
-- Without an `ask` handler there is no `ask_user` tool, and the agent is told to
-  make the reasonable assumption and say what it assumed.
+- Without an `ask` handler, on a harness that keeps
+  [approvals](#approvals-that-outlive-the-process), a question stops the run and
+  is stored; `agent.answer(id, "Word")` carries it on later, from any process.
+  With neither there is no `ask_user` tool, and the agent is told to make the
+  reasonable assumption and say what it assumed.
+- Where the agent offers options, the answer must be one of them (its text in
+  any case, or its number) unless it allowed another. An in-process handler
+  that answers something else is asked again once.
+  `ask_timeout=` gives up waiting, and `ask_default=` is the answer the agent
+  goes on with then.
 - `python=True` adds `run_python` in the workspace. On this machine it asks for
   approval on every call, like the shell — a mode never loosens the permission
   gate. Give it a [sandbox](#sandboxes-somewhere-else-to-work) and it has a shell
@@ -2199,6 +2207,26 @@ The run picks up in the step it stopped in. What that means, exactly:
   neither list it nor resume it. `self_approval=False` stops that user
   approving their own.
 
+A question works the same way. A cowork agent with no `ask` handler, on a
+harness that keeps approvals, stops at `ask_user` and the question is stored:
+
+```python
+result = await agent.run("Write up the quarter.")
+result.output             # "Waiting for an answer: writer asks: Which format? (PDF / Word)."
+result.approval.questions[0].options      # ["PDF", "Word"]
+
+result = await agent.answer(result.approval.id, "word")    # later, any process
+```
+
+`agent.answer` stores the answer and resumes the run. The answer is checked
+against the options and saved as the option's own text ("Word"). An answer that
+names no option is refused, unless the agent allowed another. The model sees it
+as the result of the `ask_user` call it made, and is not asked again.
+`approvals.answer(id, text, by=)` only stores the answer, and `deny` leaves the
+question unanswered. A question still unanswered after `modes.cowork(
+ask_timeout=…)` seconds expires, and resuming it gives the agent
+`ask_default`.
+
 Where it is kept is where the chats are: `approvals=True` uses the session
 database (PostgreSQL, MySQL, SQLite, MongoDB, Redis, DynamoDB, a storage
 account), `Harness.local()` a directory, `Harness.on(url)` turns it on by
@@ -2209,6 +2237,7 @@ for how long. From the shell:
 ```bash
 agent-harness approvals --state .harness                     # what is waiting
 agent-harness approvals approve apr_9f2c --by maria --note "checked"
+agent-harness approvals answer apr_7d1e --text Word --by ada
 agent-harness approvals resume apr_9f2c --tools              # with the run's own options
 ```
 
