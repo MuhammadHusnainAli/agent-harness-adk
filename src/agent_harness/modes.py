@@ -245,6 +245,31 @@ class Notebook:
                 for s in self.sources))
         return out
 
+    # ---- kept between runs -------------------------------------------------
+    def dump(self, *, evidence: bool = True) -> dict[str, Any]:
+        """The notebook as plain data, to be stored. Without `evidence` it is
+        the todo list and the ledger only — what a conversation carries to its
+        next turn, where what was read is in the messages, not worth a copy."""
+        held: dict[str, Any] = {
+            "todos": [t.model_dump(mode="json") for t in self.todos],
+            "sources": [s.model_dump(mode="json") for s in self.sources],
+            "ledger": self.ledger, "tracking": self.tracking,
+            "questions": self.questions}
+        if evidence:
+            held["evidence"] = list(self._evidence)
+        return held
+
+    @classmethod
+    def load(cls, held: dict[str, Any]) -> Notebook:
+        """A notebook back from `dump`."""
+        notebook = cls(sources=[Source(**s) for s in held.get("sources") or []],
+                       evidence=list(held.get("evidence") or []),
+                       ledger=bool(held.get("ledger")),
+                       tracking=bool(held.get("tracking")))
+        notebook.todos = [Todo(**t) for t in held.get("todos") or []]
+        notebook.questions = int(held.get("questions") or 0)
+        return notebook
+
     def progress(self) -> dict[str, Any]:
         return {"todos": [t.model_dump() for t in self.todos],
                 "sources": len(self.sources), "summary": self.todo_summary()}

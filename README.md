@@ -183,6 +183,11 @@ result.artifacts    # every file created or changed in the workspace, with its p
   gate. Give it a [sandbox](#sandboxes-somewhere-else-to-work) and it has a shell
   it can simply use.
 - The conversation is kept, so "now make it shorter" works on the same files.
+  So is the todo list. It is stored with the session
+  (`session.metadata["notebook"]`), so the next turn, in this process or after
+  `agent.resume(session_id)` in another, starts with the list the last turn
+  ended with. An item left open is still binding. The question limit counts
+  per turn.
 
 Three things hold in every mode:
 

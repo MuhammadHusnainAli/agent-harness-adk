@@ -66,10 +66,8 @@ from .types import (
     Message,
     ModelResponse,
     RunResult,
-    Source,
     StreamEvent,
     TextBlock,
-    Todo,
     ToolCall,
     ToolOutcome,
     ToolResultBlock,
@@ -702,15 +700,7 @@ class Agent:
                         await self.harness.sessions.load(record.session_id))
                 except ConfigurationError:
                     session = None          # gone, or never kept: the record is enough
-            notebook = None
-            if record.notebook:
-                held = record.notebook
-                notebook = Notebook(
-                    sources=[Source(**s) for s in held.get("sources") or []],
-                    evidence=list(held.get("evidence") or []),
-                    ledger=bool(held.get("ledger")), tracking=bool(held.get("tracking")))
-                notebook.todos = [Todo(**t) for t in held.get("todos") or []]
-                notebook.questions = int(held.get("questions") or 0)
+            notebook = Notebook.load(record.notebook) if record.notebook else None
             history = [m.model_copy(deep=True) for m in record.messages]
             async for event in self._drive(
                     record.task, token_stream=token_stream, session=session,
@@ -738,12 +728,7 @@ class Agent:
         """The record of a run stopped at this step, for a person to answer."""
         from .runtime.approvals import Approval, ApprovalCall
 
-        kept = None
-        if notebook is not None:
-            kept = {"todos": [t.model_dump(mode="json") for t in notebook.todos],
-                    "sources": [s.model_dump(mode="json") for s in notebook.sources],
-                    "evidence": list(notebook._evidence), "ledger": notebook.ledger,
-                    "tracking": notebook.tracking, "questions": notebook.questions}
+        kept = notebook.dump() if notebook is not None else None
         record = Approval(
             run_id=run_id, agent=self.name, user_id=session.user_id,
             tenant_id=session.tenant_id, task=task, model=model or "", step=step,
@@ -1233,6 +1218,14 @@ class Agent:
             result.mode, result.depth = profile.name, profile.depth
             if notebook is None and profile.keeps_notebook:
                 carried = relay.notebook if takeover else None
+                held = session_obj.metadata.get("notebook")
+                if (carried is None and isinstance(held, dict) and messages is None
+                        and (threaded or session is not None)):
+                    # The next turn of a conversation: the list and the ledger
+                    # it ended the last turn with. Questions are counted per run.
+                    carried = Notebook.load(held)
+                    carried.questions = 0
+                    carried.tracking = profile.sources and profile.verify_sources
                 if carried is not None and bool(carried.ledger) == bool(profile.sources):
                     # Taking the conversation over is taking the work over: the
                     # same todo list, the same numbered sources.
@@ -1721,6 +1714,9 @@ class Agent:
                 session_obj.artifacts = mine
             if result.artifacts:
                 harness.deliverables.extend(result.artifacts, run_id=run_id)
+            if notebook is not None and not one_off:
+                # Kept with the conversation, so its next turn picks the list up.
+                session_obj.metadata["notebook"] = notebook.dump(evidence=False)
             if (relay.persist if relay is not None else self.persist_session) \
                     and not one_off:
                 session_obj = await self._save_session(

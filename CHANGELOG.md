@@ -25,6 +25,15 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   may be stored.
 - `agent-harness approvals answer ID --text … --by …`.
 
+**Cowork keeps its todo list across turns**
+- When a turn ends, the notebook (the todo list and the source ledger) is
+  stored in the session as `session.metadata["notebook"]`. The next turn of
+  the same conversation starts from it, in this process or after
+  `agent.resume(session_id)` in another. An item left open is still binding.
+  What the run read is not stored, because the messages already hold it, and
+  questions are counted per turn.
+- `Notebook.dump(evidence=)` and `Notebook.load()`. Approvals now use them too.
+
 ## [0.2.0] — 2026-10-05
 
 ### Added
