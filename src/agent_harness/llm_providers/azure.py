@@ -35,6 +35,10 @@ SCOPE = "https://cognitiveservices.azure.com/.default"
 class AzureOpenAIProvider(OpenAIProvider):
     """An Azure OpenAI deployment."""
 
+    #: OpenAI's hosted tools live in its Responses API, which this server
+    #: does not offer here.
+    hosted_tools: ClassVar[frozenset[str]] = frozenset()
+
     name: ClassVar[str] = "azure"
     env_key: ClassVar[str] = "AZURE_OPENAI_API_KEY"
     default_model: ClassVar[str] = ""

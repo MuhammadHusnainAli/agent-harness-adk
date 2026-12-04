@@ -2653,6 +2653,55 @@ vendor as a preset — `OpenRouterProvider`, `GroqProvider`, `TogetherProvider`,
 `OpenAICompatibleProvider(base_url=...)` for any gateway or proxy.
 `register_provider("name", MyProvider)` adds your own.
 
+### The provider's own tools
+
+```python
+from agent_harness import Agent, hosted
+
+Agent("analyst", model="claude-sonnet-5",
+      tools=[hosted.web_search(max_uses=5), hosted.code_execution()])
+Agent("operator", model="claude-sonnet-5",
+      tools=[hosted.computer(BrowserComputer(), width=1280, height=800)])
+```
+
+`hosted.web_search`, `hosted.code_execution` and `hosted.computer` each return a
+`HostedTool`: the provider's own search, sandbox or computer-use tool. Use one
+when you want the provider's version instead of the library's. They are opt-in.
+A provider that does not have the tool refuses the request instead of running
+without it. OpenAI requests that carry one go through the Responses API.
+
+Search and code run at the provider. What they did comes back in the
+conversation as `ProviderBlock`s (`provider`, `kind`, `data`, and readable
+`text`). They are sent back to the same provider on the next turn and never to
+another one. `Usage.hosted_calls` and `Usage.hosted_cost_usd` count them.
+Computer use runs locally: each provider's actions are mapped to the same small
+set and carried out on the `Computer` you pass, behind the same permission gate
+as any other tool.
+
+### Batches: half the price, not now
+
+```python
+job = await summariser.batch({"q3": "Summarise Q3.", "q4": "Summarise Q4."})
+job.id                            # keep it; BatchJob.load(agent, id) picks it up anywhere
+await job.wait(poll=60)           # minutes to a day
+results = await job.results()     # {"q3": RunResult, "q4": RunResult}
+```
+
+`agent.batch(tasks)` sends one-turn tasks through Claude's Message Batches,
+OpenAI's Batch API or Gemini's batch mode. Each answer comes back as a
+`RunResult` under its key. No tools run in a batch. Input guardrails and the
+`model_egress` hook still apply, and the cost is charged to the budget once,
+when the results are read. `job.status()` and `job.cancel()` return a
+`BatchStatus`.
+
+### Large attachments
+
+An attachment over 20 MB is uploaded to the provider's file store first: Claude,
+OpenAI (for PDFs) or Gemini (for any file). The request then refers to it by
+`MediaBlock.file_id`, so the bytes are sent once. If the provider has no store
+for that kind of file, the call fails with a `ConfigurationError` and is not
+truncated.
+
 ### What does each provider need?
 
 ```python

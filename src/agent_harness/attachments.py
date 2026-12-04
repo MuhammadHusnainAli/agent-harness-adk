@@ -3,7 +3,9 @@
     await agent.run("What does the contract say about notice?",
                     attachments=["contract.pdf", "call.mp3", "whiteboard.jpg"])
 
-Each attachment goes one of two ways. Where the model reads that kind of thing —
+An attachment over 20 MB goes to the provider's own file store first, where it
+has one (Claude, OpenAI for PDFs, Gemini for anything), and is sent by
+reference. Each attachment goes one of two ways. Where the model reads that kind of thing —
 Claude and GPT a PDF, Gemini a recording or a video — it is sent as it is, and
 the model sees the pages, hears the voice. Where it cannot, the harness turns
 it into text first: a file is read with `parse_document`, a recording is
@@ -64,11 +66,16 @@ async def prepare_attachments(items: Any, provider: Any, model: str, *,
             raise ConfigurationError(
                 f"attachment {block.label!r} was not found at {block.path}")
         size = block.size()
-        if size > MAX_INLINE_BYTES:
-            raise ConfigurationError(
-                f"attachment {block.label!r} is {size / 1_048_576:.0f} MB; the most "
-                f"that can be sent inline is {MAX_INLINE_BYTES // 1_048_576} MB — "
-                "send a smaller file, or a URL the provider can fetch")
+        if size > MAX_INLINE_BYTES and not block.file_id:
+            if not provider.uploads(block):
+                raise ConfigurationError(
+                    f"attachment {block.label!r} is {size / 1_048_576:.0f} MB; the most "
+                    f"that can be sent inline is {MAX_INLINE_BYTES // 1_048_576} MB, and "
+                    f"{getattr(provider, 'name', 'this provider')} has no file upload for "
+                    "it here — send a smaller file, or a URL the provider can fetch")
+            # Too big for the request body: into the provider's file store, and
+            # sent by reference.
+            block = await provider.upload(block)
 
         if provider.accepts(block, model):
             out.append(block)

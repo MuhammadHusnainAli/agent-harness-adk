@@ -8,6 +8,21 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Added
 
+**Hosted tools, batches and file uploads**
+- `hosted.web_search()`, `hosted.code_execution()` and `hosted.computer(backend)`
+  (`HostedTool`) for the provider's own search, code sandbox and computer use
+  on Claude, OpenAI and Gemini. A provider without the tool refuses the request.
+- `ProviderBlock`: what a provider ran itself, kept in the conversation and
+  sent back only to that provider. `Usage.hosted_calls` and
+  `Usage.hosted_cost_usd`.
+- OpenAI requests that carry a hosted tool go through the Responses API.
+- `agent.batch(tasks)` returns a `BatchJob` (`status`, `wait`, `cancel`,
+  `results`, `BatchJob.load`) backed by Claude Message Batches, the OpenAI Batch
+  API and Gemini batch mode. Guardrails and `model_egress` apply, and the cost
+  is charged when the results are read.
+- Attachments over 20 MB are uploaded to the provider's file store and sent by
+  reference (`MediaBlock.file_id`, `file_provider`).
+
 **`ask_user` that outlives the process**
 - A cowork agent with no `ask` handler, on a harness that keeps approvals, stops
   at `ask_user`. The question is stored as an approval (`ApprovalCall.kind ==

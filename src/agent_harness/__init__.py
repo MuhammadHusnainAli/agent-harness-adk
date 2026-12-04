@@ -231,6 +231,7 @@ from .types import (
     ImageBlock,
     Message,
     ModelResponse,
+    ProviderBlock,
     RunResult,
     Source,
     StreamEvent,
@@ -285,7 +286,8 @@ _LAZY = {"MCPServer": "mcp", "MCPClient": "mcp", "MCPManager": "mcp",
          "job_store": "runtime.jobs",
          "Schedule": "runtime.schedules", "Schedules": "runtime.schedules",
          "ScheduleError": "runtime.schedules", "Cron": "runtime.recurrence",
-         "RRule": "runtime.recurrence"}
+         "RRule": "runtime.recurrence",
+         "BatchJob": "batch", "HostedTool": "hosted"}
 
 
 def __getattr__(name: str):
@@ -522,6 +524,7 @@ __all__ = [
     "AudioBlock",
     "VideoBlock",
     "DocumentBlock",
+    "ProviderBlock",
     # voice
     "VoiceAgent",
     "RealtimeAgent",
@@ -584,6 +587,9 @@ __all__ = [
     "ScheduleError",
     "Cron",
     "RRule",
+    "BatchJob",
+    "hosted",
+    "HostedTool",
     "VectorStore",
     "VectorRecord",
     "VectorHit",

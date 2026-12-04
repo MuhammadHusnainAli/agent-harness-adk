@@ -66,6 +66,7 @@ from .types import (
     MediaBlock,
     Message,
     ModelResponse,
+    ProviderBlock,
     RunResult,
     StreamEvent,
     TextBlock,
@@ -492,7 +493,16 @@ class Agent:
                 self.workspace.allow_shell = allow_shell
 
         # --- tools ------------------------------------------------------
-        self.tools = ToolRegistry(tools)
+        from .hosted import HostedTool, computer_executor
+
+        given = list(tools)
+        #: The provider's own tools (`agent_harness.hosted`), sent with every call.
+        self.hosted: list[HostedTool] = [t for t in given if isinstance(t, HostedTool)]
+        self.tools = ToolRegistry([t for t in given if not isinstance(t, HostedTool)])
+        for hosted_tool in self.hosted:
+            if hosted_tool.kind == "computer":
+                # The provider asks for the actions; they are carried out here.
+                self.tools.add(computer_executor(hosted_tool))
         if self.skills is not None:
             self.tools.extend(self.skills.tools())
         if self.memory is not None:
@@ -699,6 +709,22 @@ class Agent:
             user_id=self.trace.user_id if self.trace is not None else None,
             tenant_id=self.trace.tenant_id if self.trace is not None else None,
             **kwargs)
+
+    async def batch(self, tasks: Any, *, model: str | None = None) -> Any:
+        """Send many one-turn tasks through the provider's batch API — about
+        half the price, answered within its window rather than now. Returns a
+        `BatchJob`: `wait()`, then `results()`.
+
+            job = await summariser.batch({"q3": "Summarise Q3.", "q4": "..."})
+            await job.wait()
+            results = await job.results()       # {"q3": RunResult, "q4": RunResult}
+
+        No tools are run in a batch. Input guardrails and the `model_egress`
+        hook (governance, residency) apply to every task.
+        """
+        from .batch import submit_batch
+
+        return await submit_batch(self, tasks, model=model)
 
     async def schedule(self, task: str, **when: Any) -> Any:
         """Run this agent on a timetable — `cron=`, `rrule=` or `at=` — for
@@ -1555,6 +1581,7 @@ class Agent:
                             messages=history,
                             system=system,
                             tools=self.tools.schemas(),
+                            hosted=list(self.hosted),
                             tool_choice=tool_choice,
                             max_tokens=self.max_tokens,
                             temperature=self.temperature,
@@ -1604,6 +1631,11 @@ class Agent:
                         history.append(response.message)
                         if memory is not None:
                             memory.session.add_message(response.message)
+                        if notebook is not None and notebook.tracking:
+                            # What the provider's own search read counts as read.
+                            for block in response.message.content:
+                                if isinstance(block, ProviderBlock) and block.text:
+                                    notebook.saw(block.text)
 
                         if harness.checkpoints.should_save(step):
                             await harness.checkpoints.save(Checkpoint(
@@ -1682,6 +1714,12 @@ class Agent:
                             # checks — is asked of it.
                             result.stop_reason = "handoff"
                             break
+                        continue
+
+                    if response.stop_reason == "pause_turn":
+                        # The provider paused a long search or code run of its
+                        # own. The turn goes back as it is, and it carries on.
+                        yield StreamEvent(type="step_end", agent=self.name, step=step)
                         continue
 
                     # No tool calls — this is the answer.

@@ -2665,6 +2665,55 @@ vendor as a preset — `OpenRouterProvider`, `GroqProvider`, `TogetherProvider`,
 `OpenAICompatibleProvider(base_url=...)` for any gateway or proxy.
 `register_provider("name", MyProvider)` adds your own.
 
+### The provider's own tools
+
+```python
+from agent_harness import Agent, hosted
+
+Agent("analyst", model="claude-sonnet-5",
+      tools=[hosted.web_search(max_uses=5), hosted.code_execution()])
+Agent("operator", model="claude-sonnet-5",
+      tools=[hosted.computer(BrowserComputer(), width=1280, height=800)])
+```
+
+`hosted.web_search`, `hosted.code_execution` and `hosted.computer` each return a
+`HostedTool`: the provider's own search, sandbox or computer-use tool. Use one
+when you want the provider's version instead of the library's. They are opt-in.
+A provider that does not have the tool refuses the request instead of running
+without it. OpenAI requests that carry one go through the Responses API.
+
+Search and code run at the provider. What they did comes back in the
+conversation as `ProviderBlock`s (`provider`, `kind`, `data`, and readable
+`text`). They are sent back to the same provider on the next turn and never to
+another one. `Usage.hosted_calls` and `Usage.hosted_cost_usd` count them.
+Computer use runs locally: each provider's actions are mapped to the same small
+set and carried out on the `Computer` you pass, behind the same permission gate
+as any other tool.
+
+### Batches: half the price, not now
+
+```python
+job = await summariser.batch({"q3": "Summarise Q3.", "q4": "Summarise Q4."})
+job.id                            # keep it; BatchJob.load(agent, id) picks it up anywhere
+await job.wait(poll=60)           # minutes to a day
+results = await job.results()     # {"q3": RunResult, "q4": RunResult}
+```
+
+`agent.batch(tasks)` sends one-turn tasks through Claude's Message Batches,
+OpenAI's Batch API or Gemini's batch mode. Each answer comes back as a
+`RunResult` under its key. No tools run in a batch. Input guardrails and the
+`model_egress` hook still apply, and the cost is charged to the budget once,
+when the results are read. `job.status()` and `job.cancel()` return a
+`BatchStatus`.
+
+### Large attachments
+
+An attachment over 20 MB is uploaded to the provider's file store first: Claude,
+OpenAI (for PDFs) or Gemini (for any file). The request then refers to it by
+`MediaBlock.file_id`, so the bytes are sent once. If the provider has no store
+for that kind of file, the call fails with a `ConfigurationError` and is not
+truncated.
+
 ### What does each provider need?
 
 ```python
@@ -3082,6 +3131,21 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 ## [Unreleased]
 
 ### Added
+
+**Hosted tools, batches and file uploads**
+- `hosted.web_search()`, `hosted.code_execution()` and `hosted.computer(backend)`
+  (`HostedTool`) for the provider's own search, code sandbox and computer use
+  on Claude, OpenAI and Gemini. A provider without the tool refuses the request.
+- `ProviderBlock`: what a provider ran itself, kept in the conversation and
+  sent back only to that provider. `Usage.hosted_calls` and
+  `Usage.hosted_cost_usd`.
+- OpenAI requests that carry a hosted tool go through the Responses API.
+- `agent.batch(tasks)` returns a `BatchJob` (`status`, `wait`, `cancel`,
+  `results`, `BatchJob.load`) backed by Claude Message Batches, the OpenAI Batch
+  API and Gemini batch mode. Guardrails and `model_egress` apply, and the cost
+  is charged when the results are read.
+- Attachments over 20 MB are uploaded to the provider's file store and sent by
+  reference (`MediaBlock.file_id`, `file_provider`).
 
 **`ask_user` that outlives the process**
 - A cowork agent with no `ask` handler, on a harness that keeps approvals, stops
@@ -4738,7 +4802,7 @@ For answers to common questions about this code of conduct, see the FAQ at
 
 ### `Agent`  (class)
 One accountable agent: a model, a prompt, its tools, and its sub-agents.
-Methods: `add_handoff(self, entry: Any) -> Handoff`, `add_skill(self, skill: Skill | str) -> Skill`, `add_subagent(self, entry: Any) -> Agent`, `add_tool(self, item: Tool | Callable[..., Any]) -> Tool`, `answer(self, approval: Any, text: str, *, by: str | None = None, call: str | None = None, **kwargs: Any) -> RunResult`, `as_tool(self, name: str | None = None, description: str | None = None, *, cacheable: bool = False) -> Tool`, `call_tool(self, name: str, args: dict[str, Any] | None = None, *, run_id: str = , step: int = 0, guard: BudgetGuard | None = None, result: RunResult | None = None, call_id: str | None = None, pausable: bool = False, approval: Any...)`, `close_session(self, summary: str | None = None) -> str`, `handoff_agent(self, name: str) -> Agent | None`, `new_session(self) -> None`, `produce(self, name: str, content: str, **kw: Any) -> Artifact`, `resume(self, session: str, *, sandbox_id: str | None = None) -> Session`, `resume_approval(self, approval: Any, **kwargs: Any) -> RunResult`, `run(self, task: str | Message, *, version: str | None = None, **kwargs: Any) -> RunResult`, `run_sync(self, task: str | Message, **kwargs: Any) -> RunResult`, `schedule(self, task: str, **when: Any) -> Any`, `stream(self, task: str | Message, *, version: str | None = None, **kwargs: Any) -> AsyncIterator[StreamEvent]`, `stream_approval(self, approval: Any, **kwargs: Any) -> AsyncIterator[StreamEvent]`, `submit(self, task: str, *, session_id: str | None = None, **kwargs: Any) -> Any`, `use(self, version: str) -> Agent`, `version_spec(self, version: str | None = None) -> AgentVersion | None`
+Methods: `add_handoff(self, entry: Any) -> Handoff`, `add_skill(self, skill: Skill | str) -> Skill`, `add_subagent(self, entry: Any) -> Agent`, `add_tool(self, item: Tool | Callable[..., Any]) -> Tool`, `answer(self, approval: Any, text: str, *, by: str | None = None, call: str | None = None, **kwargs: Any) -> RunResult`, `as_tool(self, name: str | None = None, description: str | None = None, *, cacheable: bool = False) -> Tool`, `batch(self, tasks: Any, *, model: str | None = None) -> Any`, `call_tool(self, name: str, args: dict[str, Any] | None = None, *, run_id: str = , step: int = 0, guard: BudgetGuard | None = None, result: RunResult | None = None, call_id: str | None = None, pausable: bool = False, approval: Any...)`, `close_session(self, summary: str | None = None) -> str`, `handoff_agent(self, name: str) -> Agent | None`, `new_session(self) -> None`, `produce(self, name: str, content: str, **kw: Any) -> Artifact`, `resume(self, session: str, *, sandbox_id: str | None = None) -> Session`, `resume_approval(self, approval: Any, **kwargs: Any) -> RunResult`, `run(self, task: str | Message, *, version: str | None = None, **kwargs: Any) -> RunResult`, `run_sync(self, task: str | Message, **kwargs: Any) -> RunResult`, `schedule(self, task: str, **when: Any) -> Any`, `stream(self, task: str | Message, *, version: str | None = None, **kwargs: Any) -> AsyncIterator[StreamEvent]`, `stream_approval(self, approval: Any, **kwargs: Any) -> AsyncIterator[StreamEvent]`, `submit(self, task: str, *, session_id: str | None = None, **kwargs: Any) -> Any`, `use(self, version: str) -> Agent`, `version_spec(self, version: str | None = None) -> AgentVersion | None`
 Properties: available_versions, content_guardrails, conversational, depth, factory, handoffs, provider, runtime_agents_remaining, subagents, version
 
 ### `Harness`  (class)
@@ -5049,52 +5113,52 @@ Methods: `embed(self, texts: list[str]) -> list[list[float]]`
 
 ### `Provider`  (class)
 Base class for model backends. Subclasses implement `complete`.
-Methods: `accepts(self, block: MediaBlock, model: str = ) -> bool`, `aclose(self) -> None`, `complete(self, req: CompletionRequest) -> ModelResponse`, `embed(self, texts: list[str], model: str | None = None) -> list[list[float]]`, `explain(self, req: CompletionRequest) -> dict[str, Any]`, `health(self) -> dict[str, Any]`, `list_models(self) -> list[str]`, `ping(self, model: str | None = None) -> dict[str, Any]`, `plan_parameters(self, req: CompletionRequest) -> ParameterPlan`, `stream(self, req: CompletionRequest) -> AsyncIterator[StreamEvent]`
+Methods: `accepts(self, block: MediaBlock, model: str = ) -> bool`, `aclose(self) -> None`, `batch_cancel(self, batch_id: str) -> BatchStatus`, `batch_results(self, batch_id: str) -> dict[str, ModelResponse | ProviderError]`, `batch_status(self, batch_id: str) -> BatchStatus`, `batch_submit(self, requests: list[tuple[str, CompletionRequest]]) -> str`, `check_hosted(self, req: CompletionRequest) -> None`, `complete(self, req: CompletionRequest) -> ModelResponse`, `embed(self, texts: list[str], model: str | None = None) -> list[list[float]]`, `explain(self, req: CompletionRequest) -> dict[str, Any]`, `health(self) -> dict[str, Any]`, `list_models(self) -> list[str]`, `ping(self, model: str | None = None) -> dict[str, Any]`, `plan_parameters(self, req: CompletionRequest) -> ParameterPlan`, `stream(self, req: CompletionRequest) -> AsyncIterator[StreamEvent]`, `upload(self, block: MediaBlock) -> MediaBlock`, `uploads(self, block: MediaBlock) -> bool`
 Properties: http, max_retries, stats
 
 ### `AnthropicProvider`  (class)
 Base class for model backends. Subclasses implement `complete`.
-Methods: `accepts(self, block: MediaBlock, model: str = ) -> bool`, `aclose(self) -> None`, `complete(self, req: CompletionRequest) -> ModelResponse`, `embed(self, texts: list[str], model: str | None = None) -> list[list[float]]`, `explain(self, req: CompletionRequest) -> dict[str, Any]`, `health(self) -> dict[str, Any]`, `list_models(self) -> list[str]`, `ping(self, model: str | None = None) -> dict[str, Any]`, `plan_parameters(self, req: CompletionRequest) -> ParameterPlan`, `stream(self, req: CompletionRequest) -> AsyncIterator[StreamEvent]`
+Methods: `accepts(self, block: MediaBlock, model: str = ) -> bool`, `aclose(self) -> None`, `batch_cancel(self, batch_id: str) -> BatchStatus`, `batch_results(self, batch_id: str) -> dict[str, ModelResponse | ProviderError]`, `batch_status(self, batch_id: str) -> BatchStatus`, `batch_submit(self, requests: list[tuple[str, CompletionRequest]]) -> str`, `check_hosted(self, req: CompletionRequest) -> None`, `complete(self, req: CompletionRequest) -> ModelResponse`, `embed(self, texts: list[str], model: str | None = None) -> list[list[float]]`, `explain(self, req: CompletionRequest) -> dict[str, Any]`, `health(self) -> dict[str, Any]`, `list_models(self) -> list[str]`, `ping(self, model: str | None = None) -> dict[str, Any]`, `plan_parameters(self, req: CompletionRequest) -> ParameterPlan`, `stream(self, req: CompletionRequest) -> AsyncIterator[StreamEvent]`, `upload(self, block: MediaBlock) -> MediaBlock`, `uploads(self, block: MediaBlock) -> bool`
 Properties: http, max_retries, stats
 
 ### `OpenAIProvider`  (class)
 Base class for model backends. Subclasses implement `complete`.
-Methods: `accepts(self, block: MediaBlock, model: str = ) -> bool`, `aclose(self) -> None`, `complete(self, req: CompletionRequest) -> ModelResponse`, `embed(self, texts: list[str], model: str | None = None) -> list[list[float]]`, `explain(self, req: CompletionRequest) -> dict[str, Any]`, `health(self) -> dict[str, Any]`, `list_models(self) -> list[str]`, `ping(self, model: str | None = None) -> dict[str, Any]`, `plan_parameters(self, req: CompletionRequest) -> ParameterPlan`, `stream(self, req: CompletionRequest) -> AsyncIterator[StreamEvent]`
+Methods: `accepts(self, block: MediaBlock, model: str = ) -> bool`, `aclose(self) -> None`, `batch_cancel(self, batch_id: str) -> BatchStatus`, `batch_results(self, batch_id: str) -> dict[str, ModelResponse | ProviderError]`, `batch_status(self, batch_id: str) -> BatchStatus`, `batch_submit(self, requests: list[tuple[str, CompletionRequest]]) -> str`, `check_hosted(self, req: CompletionRequest) -> None`, `complete(self, req: CompletionRequest) -> ModelResponse`, `embed(self, texts: list[str], model: str | None = None) -> list[list[float]]`, `explain(self, req: CompletionRequest) -> dict[str, Any]`, `health(self) -> dict[str, Any]`, `list_models(self) -> list[str]`, `ping(self, model: str | None = None) -> dict[str, Any]`, `plan_parameters(self, req: CompletionRequest) -> ParameterPlan`, `stream(self, req: CompletionRequest) -> AsyncIterator[StreamEvent]`, `upload(self, block: MediaBlock) -> MediaBlock`, `uploads(self, block: MediaBlock) -> bool`
 Properties: http, max_retries, stats
 
 ### `GeminiProvider`  (class)
 Base class for model backends. Subclasses implement `complete`.
-Methods: `accepts(self, block: MediaBlock, model: str = ) -> bool`, `aclose(self) -> None`, `complete(self, req: CompletionRequest) -> ModelResponse`, `embed(self, texts: list[str], model: str | None = None) -> list[list[float]]`, `explain(self, req: CompletionRequest) -> dict[str, Any]`, `health(self) -> dict[str, Any]`, `list_models(self) -> list[str]`, `ping(self, model: str | None = None) -> dict[str, Any]`, `plan_parameters(self, req: CompletionRequest) -> ParameterPlan`, `stream(self, req: CompletionRequest) -> AsyncIterator[StreamEvent]`
+Methods: `accepts(self, block: MediaBlock, model: str = ) -> bool`, `aclose(self) -> None`, `batch_cancel(self, batch_id: str) -> BatchStatus`, `batch_results(self, batch_id: str) -> dict[str, ModelResponse | ProviderError]`, `batch_status(self, batch_id: str) -> BatchStatus`, `batch_submit(self, requests: list[tuple[str, CompletionRequest]]) -> str`, `check_hosted(self, req: CompletionRequest) -> None`, `complete(self, req: CompletionRequest) -> ModelResponse`, `embed(self, texts: list[str], model: str | None = None) -> list[list[float]]`, `explain(self, req: CompletionRequest) -> dict[str, Any]`, `health(self) -> dict[str, Any]`, `list_models(self) -> list[str]`, `ping(self, model: str | None = None) -> dict[str, Any]`, `plan_parameters(self, req: CompletionRequest) -> ParameterPlan`, `stream(self, req: CompletionRequest) -> AsyncIterator[StreamEvent]`, `upload(self, block: MediaBlock, *, wait: float = 120.0) -> MediaBlock`, `uploads(self, block: MediaBlock) -> bool`
 Properties: http, max_retries, stats
 
 ### `FakeProvider`  (class)
 Base class for model backends. Subclasses implement `complete`.
-Methods: `accepts(self, block: MediaBlock, model: str = ) -> bool`, `aclose(self) -> None`, `complete(self, req: CompletionRequest) -> ModelResponse`, `embed(self, texts: list[str], model: str | None = None) -> list[list[float]]`, `explain(self, req: CompletionRequest) -> dict[str, Any]`, `health(self) -> dict[str, Any]`, `list_models(self) -> list[str]`, `ping(self, model: str | None = None) -> dict[str, Any]`, `plan_parameters(self, req: CompletionRequest) -> ParameterPlan`, `queue(self, *responses: Script) -> FakeProvider`, `stream(self, req: CompletionRequest) -> Any`
+Methods: `accepts(self, block: MediaBlock, model: str = ) -> bool`, `aclose(self) -> None`, `batch_cancel(self, batch_id: str) -> BatchStatus`, `batch_results(self, batch_id: str) -> dict[str, ModelResponse | ProviderError]`, `batch_status(self, batch_id: str) -> BatchStatus`, `batch_submit(self, requests: list[tuple[str, CompletionRequest]]) -> str`, `check_hosted(self, req: CompletionRequest) -> None`, `complete(self, req: CompletionRequest) -> ModelResponse`, `embed(self, texts: list[str], model: str | None = None) -> list[list[float]]`, `explain(self, req: CompletionRequest) -> dict[str, Any]`, `health(self) -> dict[str, Any]`, `list_models(self) -> list[str]`, `ping(self, model: str | None = None) -> dict[str, Any]`, `plan_parameters(self, req: CompletionRequest) -> ParameterPlan`, `queue(self, *responses: Script) -> FakeProvider`, `stream(self, req: CompletionRequest) -> Any`, `upload(self, block: MediaBlock) -> MediaBlock`, `uploads(self, block: MediaBlock) -> bool`
 Properties: http, max_retries, stats
 
 ### `BedrockProvider`  (class)
 Anthropic models served by Bedrock, signed with SigV4.
-Methods: `accepts(self, block: MediaBlock, model: str = ) -> bool`, `aclose(self) -> None`, `complete(self, req: CompletionRequest) -> ModelResponse`, `embed(self, texts: list[str], model: str | None = None) -> list[list[float]]`, `explain(self, req: CompletionRequest) -> dict[str, Any]`, `health(self) -> dict[str, Any]`, `list_models(self) -> list[str]`, `ping(self, model: str | None = None) -> dict[str, Any]`, `plan_parameters(self, req: CompletionRequest) -> ParameterPlan`, `stream(self, req: CompletionRequest) -> AsyncIterator[StreamEvent]`
+Methods: `accepts(self, block: MediaBlock, model: str = ) -> bool`, `aclose(self) -> None`, `batch_cancel(self, batch_id: str) -> BatchStatus`, `batch_results(self, batch_id: str) -> dict[str, ModelResponse | ProviderError]`, `batch_status(self, batch_id: str) -> BatchStatus`, `batch_submit(self, requests: list[tuple[str, CompletionRequest]]) -> str`, `check_hosted(self, req: CompletionRequest) -> None`, `complete(self, req: CompletionRequest) -> ModelResponse`, `embed(self, texts: list[str], model: str | None = None) -> list[list[float]]`, `explain(self, req: CompletionRequest) -> dict[str, Any]`, `health(self) -> dict[str, Any]`, `list_models(self) -> list[str]`, `ping(self, model: str | None = None) -> dict[str, Any]`, `plan_parameters(self, req: CompletionRequest) -> ParameterPlan`, `stream(self, req: CompletionRequest) -> AsyncIterator[StreamEvent]`, `upload(self, block: MediaBlock) -> MediaBlock`, `uploads(self, block: MediaBlock) -> bool`
 Properties: credentials, http, max_retries, stats
 
 ### `VertexProvider`  (class)
 Claude on Vertex AI.
-Methods: `accepts(self, block: MediaBlock, model: str = ) -> bool`, `aclose(self) -> None`, `complete(self, req: CompletionRequest) -> ModelResponse`, `embed(self, texts: list[str], model: str | None = None) -> list[list[float]]`, `explain(self, req: CompletionRequest) -> dict[str, Any]`, `health(self) -> dict[str, Any]`, `list_models(self) -> list[str]`, `ping(self, model: str | None = None) -> dict[str, Any]`, `plan_parameters(self, req: CompletionRequest) -> ParameterPlan`, `stream(self, req: CompletionRequest) -> AsyncIterator[StreamEvent]`
+Methods: `accepts(self, block: MediaBlock, model: str = ) -> bool`, `aclose(self) -> None`, `batch_cancel(self, batch_id: str) -> BatchStatus`, `batch_results(self, batch_id: str) -> dict[str, ModelResponse | ProviderError]`, `batch_status(self, batch_id: str) -> BatchStatus`, `batch_submit(self, requests: list[tuple[str, CompletionRequest]]) -> str`, `check_hosted(self, req: CompletionRequest) -> None`, `complete(self, req: CompletionRequest) -> ModelResponse`, `embed(self, texts: list[str], model: str | None = None) -> list[list[float]]`, `explain(self, req: CompletionRequest) -> dict[str, Any]`, `health(self) -> dict[str, Any]`, `list_models(self) -> list[str]`, `ping(self, model: str | None = None) -> dict[str, Any]`, `plan_parameters(self, req: CompletionRequest) -> ParameterPlan`, `stream(self, req: CompletionRequest) -> AsyncIterator[StreamEvent]`, `upload(self, block: MediaBlock) -> MediaBlock`, `uploads(self, block: MediaBlock) -> bool`
 Properties: endpoint, http, max_retries, stats
 
 ### `VertexGeminiProvider`  (class)
 Gemini on Vertex AI.
-Methods: `accepts(self, block: MediaBlock, model: str = ) -> bool`, `aclose(self) -> None`, `complete(self, req: CompletionRequest) -> ModelResponse`, `embed(self, texts: list[str], model: str | None = None) -> list[list[float]]`, `explain(self, req: CompletionRequest) -> dict[str, Any]`, `health(self) -> dict[str, Any]`, `list_models(self) -> list[str]`, `ping(self, model: str | None = None) -> dict[str, Any]`, `plan_parameters(self, req: CompletionRequest) -> ParameterPlan`, `stream(self, req: CompletionRequest) -> AsyncIterator[StreamEvent]`
+Methods: `accepts(self, block: MediaBlock, model: str = ) -> bool`, `aclose(self) -> None`, `batch_cancel(self, batch_id: str) -> BatchStatus`, `batch_results(self, batch_id: str) -> dict[str, ModelResponse | ProviderError]`, `batch_status(self, batch_id: str) -> BatchStatus`, `batch_submit(self, requests: list[tuple[str, CompletionRequest]]) -> str`, `check_hosted(self, req: CompletionRequest) -> None`, `complete(self, req: CompletionRequest) -> ModelResponse`, `embed(self, texts: list[str], model: str | None = None) -> list[list[float]]`, `explain(self, req: CompletionRequest) -> dict[str, Any]`, `health(self) -> dict[str, Any]`, `list_models(self) -> list[str]`, `ping(self, model: str | None = None) -> dict[str, Any]`, `plan_parameters(self, req: CompletionRequest) -> ParameterPlan`, `stream(self, req: CompletionRequest) -> AsyncIterator[StreamEvent]`, `upload(self, block: MediaBlock, *, wait: float = 120.0) -> MediaBlock`, `uploads(self, block: MediaBlock) -> bool`
 Properties: endpoint, http, max_retries, stats
 
 ### `AzureOpenAIProvider`  (class)
 An Azure OpenAI deployment.
-Methods: `accepts(self, block: MediaBlock, model: str = ) -> bool`, `aclose(self) -> None`, `complete(self, req: CompletionRequest) -> ModelResponse`, `embed(self, texts: list[str], model: str | None = None) -> list[list[float]]`, `explain(self, req: CompletionRequest) -> dict[str, Any]`, `health(self) -> dict[str, Any]`, `list_models(self) -> list[str]`, `ping(self, model: str | None = None) -> dict[str, Any]`, `plan_parameters(self, req: CompletionRequest) -> ParameterPlan`, `stream(self, req: CompletionRequest) -> AsyncIterator[StreamEvent]`
+Methods: `accepts(self, block: MediaBlock, model: str = ) -> bool`, `aclose(self) -> None`, `batch_cancel(self, batch_id: str) -> BatchStatus`, `batch_results(self, batch_id: str) -> dict[str, ModelResponse | ProviderError]`, `batch_status(self, batch_id: str) -> BatchStatus`, `batch_submit(self, requests: list[tuple[str, CompletionRequest]]) -> str`, `check_hosted(self, req: CompletionRequest) -> None`, `complete(self, req: CompletionRequest) -> ModelResponse`, `embed(self, texts: list[str], model: str | None = None) -> list[list[float]]`, `explain(self, req: CompletionRequest) -> dict[str, Any]`, `health(self) -> dict[str, Any]`, `list_models(self) -> list[str]`, `ping(self, model: str | None = None) -> dict[str, Any]`, `plan_parameters(self, req: CompletionRequest) -> ParameterPlan`, `stream(self, req: CompletionRequest) -> AsyncIterator[StreamEvent]`, `upload(self, block: MediaBlock) -> MediaBlock`, `uploads(self, block: MediaBlock) -> bool`
 Properties: http, max_retries, stats
 
 ### `AzureFoundryProvider`  (class)
 Azure AI Foundry, which serves many model families on one endpoint.
-Methods: `accepts(self, block: MediaBlock, model: str = ) -> bool`, `aclose(self) -> None`, `complete(self, req: CompletionRequest) -> ModelResponse`, `embed(self, texts: list[str], model: str | None = None) -> list[list[float]]`, `explain(self, req: CompletionRequest) -> dict[str, Any]`, `health(self) -> dict[str, Any]`, `list_models(self) -> list[str]`, `ping(self, model: str | None = None) -> dict[str, Any]`, `plan_parameters(self, req: CompletionRequest) -> ParameterPlan`, `stream(self, req: CompletionRequest) -> AsyncIterator[StreamEvent]`
+Methods: `accepts(self, block: MediaBlock, model: str = ) -> bool`, `aclose(self) -> None`, `batch_cancel(self, batch_id: str) -> BatchStatus`, `batch_results(self, batch_id: str) -> dict[str, ModelResponse | ProviderError]`, `batch_status(self, batch_id: str) -> BatchStatus`, `batch_submit(self, requests: list[tuple[str, CompletionRequest]]) -> str`, `check_hosted(self, req: CompletionRequest) -> None`, `complete(self, req: CompletionRequest) -> ModelResponse`, `embed(self, texts: list[str], model: str | None = None) -> list[list[float]]`, `explain(self, req: CompletionRequest) -> dict[str, Any]`, `health(self) -> dict[str, Any]`, `list_models(self) -> list[str]`, `ping(self, model: str | None = None) -> dict[str, Any]`, `plan_parameters(self, req: CompletionRequest) -> ParameterPlan`, `stream(self, req: CompletionRequest) -> AsyncIterator[StreamEvent]`, `upload(self, block: MediaBlock) -> MediaBlock`, `uploads(self, block: MediaBlock) -> bool`
 Properties: http, max_retries, stats
 
 ### `GoogleAuth`  (class)
@@ -5105,7 +5169,7 @@ Properties: refreshable
 ### `CompletionRequest`  (class)
 Everything one model call needs, in a form every adapter accepts.
 Methods: `merged(self, **overrides: Any) -> CompletionRequest`
-Fields: model, messages, system, tools, tool_choice, max_tokens, effort, thinking, thinking_budget, temperature, top_p, top_k, min_p, frequency_penalty, presence_penalty, repetition_penalty, seed, stop, response_schema, response_mime_type, parallel_tool_calls, cache, speed, user
+Fields: model, messages, system, tools, tool_choice, hosted, max_tokens, effort, thinking, thinking_budget, temperature, top_p, top_k, min_p, frequency_penalty, presence_penalty, repetition_penalty, seed, stop, response_schema, response_mime_type, parallel_tool_calls, cache, speed
 
 ### `ToolSchema`  (class)
 A tool as the model sees it: a name, a reason to call it, and a shape.
@@ -5289,12 +5353,12 @@ Methods: `history(self, run_id: str) -> list[Checkpoint]`, `inspect(self, run_id
 
 ### `RecordingProvider`  (class)
 Wraps a real provider and writes every exchange to a JSONL file.
-Methods: `accepts(self, block: MediaBlock, model: str = ) -> bool`, `aclose(self) -> None`, `complete(self, req: CompletionRequest) -> ModelResponse`, `embed(self, texts: list[str], model: str | None = None) -> list[list[float]]`, `explain(self, req: CompletionRequest) -> dict[str, Any]`, `health(self) -> dict[str, Any]`, `list_models(self) -> list[str]`, `ping(self, model: str | None = None) -> dict[str, Any]`, `plan_parameters(self, req: CompletionRequest) -> ParameterPlan`, `stream(self, req: CompletionRequest) -> AsyncIterator[StreamEvent]`
+Methods: `accepts(self, block: MediaBlock, model: str = ) -> bool`, `aclose(self) -> None`, `batch_cancel(self, batch_id: str) -> BatchStatus`, `batch_results(self, batch_id: str) -> dict[str, ModelResponse | ProviderError]`, `batch_status(self, batch_id: str) -> BatchStatus`, `batch_submit(self, requests: list[tuple[str, CompletionRequest]]) -> str`, `check_hosted(self, req: CompletionRequest) -> None`, `complete(self, req: CompletionRequest) -> ModelResponse`, `embed(self, texts: list[str], model: str | None = None) -> list[list[float]]`, `explain(self, req: CompletionRequest) -> dict[str, Any]`, `health(self) -> dict[str, Any]`, `list_models(self) -> list[str]`, `ping(self, model: str | None = None) -> dict[str, Any]`, `plan_parameters(self, req: CompletionRequest) -> ParameterPlan`, `stream(self, req: CompletionRequest) -> AsyncIterator[StreamEvent]`, `upload(self, block: MediaBlock) -> MediaBlock`, `uploads(self, block: MediaBlock) -> bool`
 Properties: http, max_retries, stats
 
 ### `ReplayProvider`  (class)
 Replays a recording. No network, no keys, no spend.
-Methods: `accepts(self, block: MediaBlock, model: str = ) -> bool`, `aclose(self) -> None`, `complete(self, req: CompletionRequest) -> ModelResponse`, `embed(self, texts: list[str], model: str | None = None) -> list[list[float]]`, `explain(self, req: CompletionRequest) -> dict[str, Any]`, `health(self) -> dict[str, Any]`, `list_models(self) -> list[str]`, `ping(self, model: str | None = None) -> dict[str, Any]`, `plan_parameters(self, req: CompletionRequest) -> ParameterPlan`, `stream(self, req: CompletionRequest) -> AsyncIterator[StreamEvent]`
+Methods: `accepts(self, block: MediaBlock, model: str = ) -> bool`, `aclose(self) -> None`, `batch_cancel(self, batch_id: str) -> BatchStatus`, `batch_results(self, batch_id: str) -> dict[str, ModelResponse | ProviderError]`, `batch_status(self, batch_id: str) -> BatchStatus`, `batch_submit(self, requests: list[tuple[str, CompletionRequest]]) -> str`, `check_hosted(self, req: CompletionRequest) -> None`, `complete(self, req: CompletionRequest) -> ModelResponse`, `embed(self, texts: list[str], model: str | None = None) -> list[list[float]]`, `explain(self, req: CompletionRequest) -> dict[str, Any]`, `health(self) -> dict[str, Any]`, `list_models(self) -> list[str]`, `ping(self, model: str | None = None) -> dict[str, Any]`, `plan_parameters(self, req: CompletionRequest) -> ParameterPlan`, `stream(self, req: CompletionRequest) -> AsyncIterator[StreamEvent]`, `upload(self, block: MediaBlock) -> MediaBlock`, `uploads(self, block: MediaBlock) -> bool`
 Properties: exhausted, http, max_retries, stats
 
 ### `DeliverableStore`  (class)
@@ -5415,7 +5479,7 @@ Fields: type, text, agent, step, data
 ### `Usage`  (class)
 Token and money accounting for a single call, or a whole run once summed.
 Properties: total_tokens
-Fields: input_tokens, output_tokens, cache_read_tokens, cache_write_tokens, cost_usd, calls
+Fields: input_tokens, output_tokens, cache_read_tokens, cache_write_tokens, cost_usd, calls, hosted_calls, hosted_cost_usd
 
 ### `Artifact`  (class)
 A file or document a run produced. Sub-agents hand these back, not transcripts.
@@ -5451,25 +5515,25 @@ Whatever you have, as the block that carries it.
 Something that is not text: an image, a recording, a clip, a file.
 Methods: `from_bytes(data: bytes, media_type: str | None = None, **fields: Any) -> Any`, `from_path(path: str | Path, media_type: str | None = None, **fields: Any) -> Any`, `from_url(url: str, media_type: str | None = None, **fields: Any) -> Any`, `load(self) -> str`, `read(self) -> bytes`, `size(self) -> int`
 Properties: inline, label
-Fields: media_type, data, url, path, name, type
+Fields: media_type, data, url, path, name, file_id, file_provider, type
 
 ### `AudioBlock`  (class)
 A recording. Models that listen take it as it is; for one that cannot, the harness transcribes it first, if it has been given something to transcribe with.
 Methods: `from_bytes(data: bytes, media_type: str | None = None, **fields: Any) -> Any`, `from_path(path: str | Path, media_type: str | None = None, **fields: Any) -> Any`, `from_url(url: str, media_type: str | None = None, **fields: Any) -> Any`, `load(self) -> str`, `read(self) -> bytes`, `size(self) -> int`
 Properties: inline, label
-Fields: media_type, data, url, path, name, type
+Fields: media_type, data, url, path, name, file_id, file_provider, type
 
 ### `VideoBlock`  (class)
 Something that is not text: an image, a recording, a clip, a file.
 Methods: `from_bytes(data: bytes, media_type: str | None = None, **fields: Any) -> Any`, `from_path(path: str | Path, media_type: str | None = None, **fields: Any) -> Any`, `from_url(url: str, media_type: str | None = None, **fields: Any) -> Any`, `load(self) -> str`, `read(self) -> bytes`, `size(self) -> int`
 Properties: inline, label
-Fields: media_type, data, url, path, name, type
+Fields: media_type, data, url, path, name, file_id, file_provider, type
 
 ### `DocumentBlock`  (class)
 A file to read: a PDF, a Word document, a spreadsheet, a text file.
 Methods: `from_bytes(data: bytes, media_type: str | None = None, **fields: Any) -> Any`, `from_path(path: str | Path, media_type: str | None = None, **fields: Any) -> Any`, `from_url(url: str, media_type: str | None = None, **fields: Any) -> Any`, `load(self) -> str`, `read(self) -> bytes`, `size(self) -> int`
 Properties: inline, label
-Fields: media_type, data, url, path, name, type
+Fields: media_type, data, url, path, name, file_id, file_provider, type
 
 ## Voice
 
@@ -5539,7 +5603,7 @@ An MCP server misbehaved.
 
 ## Also exported
 
-`Handoff`, `HandoffRecord`, `OpenAICompatibleProvider`, `OpenRouterProvider`, `GroqProvider`, `TogetherProvider`, `DeepSeekProvider`, `MistralProvider`, `XAIProvider`, `FireworksProvider`, `CerebrasProvider`, `OllamaProvider`, `LMStudioProvider`, `VLLMProvider`, `list_llm_providers`, `describe_llm_provider`, `check_llm_provider`, `ping_llm_provider`, `ProviderSpec`, `ProviderField`, `ProviderCheck`, `ParameterPlan`, `validate_parameters`, `RetryPolicy`, `RetryEvent`, `CircuitBreaker`, `MCPAgentServer`, `Governance`, `AgentIdentity`, `Approvals`, `Approval`, `ApprovalCall`, `ApprovalStore`, `MemoryApprovalStore`, `FileApprovalStore`, `SessionApprovalStore`, `ApprovalError`, `QuotaExceededError`, `AuthenticationError`, `InvalidRequestError`, `ModelNotFoundError`, `ContextWindowExceededError`, `ProviderTimeoutError`, `ProviderConnectionError`, `ProviderUnavailableError`, `WorkflowError`, `Workflow`, `WorkflowSpec`, `WorkflowResult`, `WorkflowEvent`, `StepResult`, `A2AServer`, `A2AClient`, `RemoteAgent`, `A2AError`, `OpenAPIToolkit`, `openapi_tools`, `WebSearch`, `make_search_tool`, `KnowledgeBase`, `vector_store`, `SharedState`, `MemorySharedState`, `SQLSharedState`, `RedisSharedState`, `SharedBudget`, `SharedWindow`, `SharedCircuitBreaker`, `shared_state`, `Job`, `JobQueue`, `Worker`, `JobStore`, `MemoryJobStore`, `SQLJobStore`, `RedisJobStore`, `job_store`, `JobError`, `Schedule`, `Schedules`, `ScheduleError`, `Cron`, `RRule`, `VectorRecord`, `VectorHit`, `VectorStoreError`, `ImageGenerator`, `image_tools`, `GeneratedImage`, `Browser`, `browser_tools`, `computer_tool`, `Computer`, `BrowserComputer`, `DesktopComputer`
+`Handoff`, `HandoffRecord`, `OpenAICompatibleProvider`, `OpenRouterProvider`, `GroqProvider`, `TogetherProvider`, `DeepSeekProvider`, `MistralProvider`, `XAIProvider`, `FireworksProvider`, `CerebrasProvider`, `OllamaProvider`, `LMStudioProvider`, `VLLMProvider`, `list_llm_providers`, `describe_llm_provider`, `check_llm_provider`, `ping_llm_provider`, `ProviderSpec`, `ProviderField`, `ProviderCheck`, `ParameterPlan`, `validate_parameters`, `RetryPolicy`, `RetryEvent`, `CircuitBreaker`, `MCPAgentServer`, `Governance`, `AgentIdentity`, `Approvals`, `Approval`, `ApprovalCall`, `ApprovalStore`, `MemoryApprovalStore`, `FileApprovalStore`, `SessionApprovalStore`, `ApprovalError`, `ProviderBlock`, `QuotaExceededError`, `AuthenticationError`, `InvalidRequestError`, `ModelNotFoundError`, `ContextWindowExceededError`, `ProviderTimeoutError`, `ProviderConnectionError`, `ProviderUnavailableError`, `WorkflowError`, `Workflow`, `WorkflowSpec`, `WorkflowResult`, `WorkflowEvent`, `StepResult`, `A2AServer`, `A2AClient`, `RemoteAgent`, `A2AError`, `OpenAPIToolkit`, `openapi_tools`, `WebSearch`, `make_search_tool`, `KnowledgeBase`, `vector_store`, `SharedState`, `MemorySharedState`, `SQLSharedState`, `RedisSharedState`, `SharedBudget`, `SharedWindow`, `SharedCircuitBreaker`, `shared_state`, `Job`, `JobQueue`, `Worker`, `JobStore`, `MemoryJobStore`, `SQLJobStore`, `RedisJobStore`, `job_store`, `JobError`, `Schedule`, `Schedules`, `ScheduleError`, `Cron`, `RRule`, `BatchJob`, `hosted`, `HostedTool`, `VectorRecord`, `VectorHit`, `VectorStoreError`, `ImageGenerator`, `image_tools`, `GeneratedImage`, `Browser`, `browser_tools`, `computer_tool`, `Computer`, `BrowserComputer`, `DesktopComputer`
 
 ---
 

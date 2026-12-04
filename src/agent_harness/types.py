@@ -27,6 +27,7 @@ __all__ = [
     "AudioBlock",
     "VideoBlock",
     "DocumentBlock",
+    "ProviderBlock",
     "MediaBlock",
     "attach",
     "ContentBlock",
@@ -80,6 +81,28 @@ class ToolResultBlock(_Block):
     is_error: bool = False
 
 
+class ProviderBlock(_Block):
+    """Something a provider did itself and handed back as part of its answer:
+    a web search it ran, code it executed, the reasoning that went with them.
+
+    Kept in the conversation as the provider sent it, because the same
+    provider needs it back on the next turn. Another provider is never sent it
+    — it would mean nothing there — and the loop never runs it: it already ran.
+    `text` is what it found, readable, so it can be shown and checked.
+    """
+
+    type: Literal["provider"] = "provider"
+    provider: str
+    #: What it is in the provider's own terms: "web_search_tool_result",
+    #: "code_interpreter_call", "executableCode" ...
+    kind: str = ""
+    data: dict[str, Any] = Field(default_factory=dict)
+    text: str = ""
+    #: False for what is kept only to read — search grounding Gemini reports
+    #: beside the answer — and must not be sent back.
+    resend: bool = True
+
+
 class MediaBlock(_Block):
     """Something that is not text: an image, a recording, a clip, a file.
 
@@ -95,6 +118,10 @@ class MediaBlock(_Block):
     url: str | None = None
     path: str | None = None
     name: str = ""
+    #: An upload to a provider's file store: the id or URI it gave, and whose
+    #: it is. Sent by reference to that provider, so the bytes go up once.
+    file_id: str | None = None
+    file_provider: str = ""
 
     @classmethod
     def from_path(cls, path: str | Path, media_type: str | None = None,
@@ -224,7 +251,7 @@ def attach(source: Any, media_type: str | None = None, **fields: Any) -> MediaBl
 
 ContentBlock = Annotated[
     TextBlock | ThinkingBlock | ToolUseBlock | ToolResultBlock | ImageBlock
-    | AudioBlock | VideoBlock | DocumentBlock,
+    | AudioBlock | VideoBlock | DocumentBlock | ProviderBlock,
     Field(discriminator="type"),
 ]
 
@@ -289,6 +316,10 @@ class Usage(BaseModel):
     cache_write_tokens: int = 0
     cost_usd: float = 0.0
     calls: int = 0
+    #: Searches and code runs the provider did itself, and what they cost on
+    #: top of the tokens (a web search is priced per search).
+    hosted_calls: int = 0
+    hosted_cost_usd: float = 0.0
 
     @property
     def total_tokens(self) -> int:
@@ -302,6 +333,8 @@ class Usage(BaseModel):
             cache_write_tokens=self.cache_write_tokens + other.cache_write_tokens,
             cost_usd=round(self.cost_usd + other.cost_usd, 8),
             calls=self.calls + other.calls,
+            hosted_calls=self.hosted_calls + other.hosted_calls,
+            hosted_cost_usd=round(self.hosted_cost_usd + other.hosted_cost_usd, 8),
         )
 
     def __iadd__(self, other: Usage) -> Usage:

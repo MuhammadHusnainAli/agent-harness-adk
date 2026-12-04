@@ -171,6 +171,10 @@ class _VertexMixin:
 class VertexProvider(_VertexMixin, AnthropicProvider):
     """Claude on Vertex AI."""
 
+    #: Claude's hosted tools are switched on by Anthropic API beta flags this
+    #: platform does not take; its own versions are not wired up here.
+    hosted_tools: ClassVar[frozenset[str]] = frozenset()
+
     name: ClassVar[str] = "vertex"
     env_key: ClassVar[str] = ""
     default_model: ClassVar[str] = "claude-opus-5"
