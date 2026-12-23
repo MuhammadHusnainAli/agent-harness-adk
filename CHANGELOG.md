@@ -6,7 +6,15 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+## [0.3.0] — 2026-12-23
+
 ### Added
+
+**The Rust crate**
+- [`agent-harness-adk` on crates.io](https://crates.io/crates/agent-harness-adk),
+  imported as `agent_harness`: the Rust port of this library. Both packages are
+  released together under one version number. The crate does not have the
+  features listed below yet; its README says what is missing.
 
 **Hosted tools, batches and file uploads**
 - `hosted.web_search()`, `hosted.code_execution()` and `hosted.computer(backend)`
@@ -206,6 +214,19 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - SQLite: several processes opening a new database file at once could fail
   with "database is locked" while switching to WAL. The switch is now retried
   for up to the connection's timeout.
+- SQL stores: a write that went in, and was written over by another process a
+  moment later, was taken for one that had lost the race. A shared budget then
+  charged one call twice, and sessions and jobs reported a conflict that had
+  not happened. The row count now decides. (Rust: SQL sessions.)
+- The browser gets 60 seconds to start, not 20. A cold start on a busy machine
+  could take longer.
+- Rust: an environment variable with a space or a quote reached a Daytona
+  sandbox cut short, and part of its value could be run as a command.
+
+### Security
+- `certifi` in the lockfile is now 2026.11.20 (PYSEC-2026-4320).
+- Rust: `serde_json`, `url` and `ed25519-dalek` are at versions with no known
+  vulnerabilities, and the pipeline audits the crate from now on.
 
 ## [0.2.0] — 2026-10-05
 
@@ -1117,7 +1138,8 @@ The first release. Published as `agent-harness-adk`, imported as `agent_harness`
 - Typed (`py.typed`), three runtime dependencies, ~100 ms import.
 - 150 tests, green on Python 3.10 through 3.14.
 
-[Unreleased]: https://github.com/MuhammadHusnainAli/agent-harness-adk/compare/v0.2.0...HEAD
+[Unreleased]: https://github.com/MuhammadHusnainAli/agent-harness-adk/compare/v0.3.0...HEAD
+[0.3.0]: https://github.com/MuhammadHusnainAli/agent-harness-adk/compare/v0.2.0...v0.3.0
 [0.2.0]: https://github.com/MuhammadHusnainAli/agent-harness-adk/compare/v0.1.4...v0.2.0
 [0.1.4]: https://github.com/MuhammadHusnainAli/agent-harness-adk/compare/v0.1.3...v0.1.4
 [0.1.3]: https://github.com/MuhammadHusnainAli/agent-harness-adk/compare/v0.1.2...v0.1.3

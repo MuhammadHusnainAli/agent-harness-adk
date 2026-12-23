@@ -26,7 +26,7 @@ use base64::Engine;
 use reqwest::Method;
 use serde_json::{Map, Value, json};
 
-use super::base::{ExecResult, SandboxBackend};
+use super::base::{ExecResult, SandboxBackend, q};
 use super::command::{Given, Opts, http_client, said, timed_out};
 use crate::errors::{Error, Result};
 
@@ -86,16 +86,14 @@ struct Live {
     adopted: bool,
 }
 
-/// The command as the SDK sends it: the script base64-encoded and piped to
-/// `sh`, each variable exported from base64 too, so no quoting can break it.
+/// The command as one line: the script, with its variables exported at the
+/// top, base64-encoded and piped to `sh`. Nothing in the line itself is left
+/// for a shell to expand, so a value arrives as written however many shells
+/// read the line on the way.
 pub fn wrap_command(command: &str, env: &BTreeMap<String, String>) -> String {
     let enc = |s: &str| base64::engine::general_purpose::STANDARD.encode(s.as_bytes());
-    let mut cmd = format!("echo '{}' | base64 -d | sh", enc(command));
-    if !env.is_empty() {
-        let exports: Vec<String> = env.iter().map(|(k, v)| format!("export {k}=$(echo '{}' | base64 -d)", enc(v))).collect();
-        cmd = format!("{}; {cmd}", exports.join(";"));
-    }
-    format!("sh -c \"{cmd}\"")
+    let exports: String = env.iter().map(|(k, v)| format!("export {k}={}\n", q(v))).collect();
+    format!("sh -c \"echo '{}' | base64 -d | sh\"", enc(&format!("{exports}{command}")))
 }
 
 impl DaytonaSandbox {
@@ -472,7 +470,21 @@ mod tests {
         assert!(DaytonaSandbox::new(json!({"box": 1}).as_object().unwrap()).err().unwrap().to_string().contains("SDK object"));
         let mut env = BTreeMap::new();
         env.insert("A".to_string(), "it's".to_string());
-        assert_eq!(wrap_command("ls", &env), "sh -c \"export A=$(echo 'aXQncw==' | base64 -d); echo 'bHM=' | base64 -d | sh\"");
+        let line = wrap_command("ls", &env);
+        assert!(!line.contains('$') && !line.contains("it's"), "{line}");
+    }
+
+    #[tokio::test]
+    async fn a_variable_arrives_as_written_and_is_never_run() {
+        if !on_path("sh") || !on_path("base64") {
+            return;
+        }
+        for value in ["hi 'there'", "a; echo ran", "$(echo ran)", "`echo ran`", "two  spaces\nand a line", "\"$HOME\" \\ *"] {
+            let env = BTreeMap::from([("V".to_string(), value.to_string())]);
+            let line = wrap_command("printf %s \"$V\"; exit 3", &env);
+            let (code, out, _) = run_process(vec!["sh".into(), "-c".into(), line], None, 30.0).await.unwrap().unwrap();
+            assert_eq!((code, String::from_utf8_lossy(&out).as_ref()), (3, value));
+        }
     }
 
     #[tokio::test]

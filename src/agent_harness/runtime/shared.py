@@ -143,9 +143,9 @@ class MemorySharedState(SharedState):
 class SQLSharedState(SharedState):
     """Documents in a table, over any of the SQL memory backends.
 
-    A write is one statement that only matches the version it expects, and is
-    confirmed by reading back the mark it left — the same way the SQL session
-    store saves, so it behaves the same on every driver.
+    A write is one statement that only matches the version it expects, and it
+    went in if it changed a row. A driver that cannot count rows is asked for
+    the mark the write left instead.
     """
 
     def __init__(self, database: Any, *, table: str = "agent_shared_state") -> None:
@@ -203,11 +203,16 @@ class SQLSharedState(SharedState):
                                        (key,)):
                     raise
                 return False
+            return True
         else:
-            await db._execute(
+            changed = await db._execute(
                 db._q(f"UPDATE {t} SET version = ?, rev = ?, expires = ?, value = ? "
                       "WHERE skey = ? AND version = ?"),
                 (expect + 1, rev, expires, text, key, expect))
+            # The row count is the answer. Reading our mark back is not: another
+            # process may have written on top of a write that did go in.
+            if changed is not None:
+                return changed == 1
         rows = await db._fetch(db._q(f"SELECT rev FROM {t} WHERE skey = ?"), (key,))
         return bool(rows) and rows[0]["rev"] == rev
 

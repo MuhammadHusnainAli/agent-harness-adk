@@ -6,8 +6,8 @@
 //!
 //! This crate is the Rust port of the Python package of the same name
 //! (`pip install agent-harness-adk`). The concepts, names and JSON shapes match,
-//! so a session saved by one can be read by the other. See `track.md` for which
-//! parts of the Python library have been ported so far.
+//! so a session saved by one can be read by the other. The README lists
+//! which parts of the Python library have not been ported yet.
 
 pub mod a2a;
 pub mod agent;

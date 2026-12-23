@@ -61,10 +61,11 @@ class MySQLMemory(SQLMemoryStore):
                 **self.connect_args, **self.options)
             return self._pool
 
-    async def _execute(self, sql: str, params: tuple[Any, ...] = ()) -> None:
+    async def _execute(self, sql: str, params: tuple[Any, ...] = ()) -> int:
         pool = await self._ensure_pool()
         async with pool.acquire() as conn, conn.cursor() as cur:
             await cur.execute(sql, params)
+            return cur.rowcount
 
     async def _fetch(self, sql: str,
                      params: tuple[Any, ...] = ()) -> list[dict[str, Any]]:

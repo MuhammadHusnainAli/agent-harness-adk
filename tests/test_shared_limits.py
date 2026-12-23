@@ -145,6 +145,50 @@ async def test_every_store_keeps_the_contract(kind, tmp_path):
         await state.aclose()
 
 
+def overtake(db, table):
+    """Another process writes to every row right after our next update."""
+    real = db._execute
+
+    async def execute(sql, params=()):
+        changed = await real(sql, params)
+        if sql.startswith("UPDATE"):
+            db._execute = real
+            await real(f"UPDATE {table} SET version = version + 1, rev = 'theirs'")
+        return changed
+
+    db._execute = execute
+
+
+async def test_a_write_that_is_written_over_at_once_still_went_in(tmp_path):
+    from agent_harness.runtime.jobs import Job, job_store
+    from agent_harness.runtime.session import Session
+    from agent_harness.sessions import session_provider
+
+    # Taking it for a lost race would make the change twice: one call, two charges.
+    state = shared_state(f"sqlite:///{tmp_path / 'limits.db'}")
+    await state.write("k", {"n": 0}, expect=0)
+    overtake(state.db, state.table)
+    edits = []
+    await state.update("k", lambda doc: (edits.append(1) or {"n": doc["n"] + 1}, None))
+    assert len(edits) == 1 and (await state.read("k")) == ({"n": 1}, 3)
+    await state.aclose()
+
+    jobs = job_store(f"sqlite:///{tmp_path / 'jobs.db'}")
+    job = await jobs.create(Job(agent="a", task="t"))
+    overtake(jobs.db, jobs.table)
+    assert (await jobs.save(job)).version == 2
+    await jobs.aclose()
+
+    chats = session_provider(f"sqlite:///{tmp_path / 'chats.db'}")
+    session = Session(id="s", agent="a", version=1)
+    assert await chats._write(session, 0)
+    overtake(chats.db, chats.table)
+    session.version = 2
+    assert await chats._write(session, 1)
+    assert not await chats._write(session, 1)              # a stale version
+    await chats.aclose()
+
+
 @pytest.mark.parametrize("variable, driver", [
     ("AH_TEST_REDIS_URL", "redis"), ("AH_TEST_POSTGRES_URL", "asyncpg"),
     ("AH_TEST_MYSQL_URL", "aiomysql")])
@@ -419,6 +463,8 @@ async def main():
     print(len(provider.requests))
     await harness.aclose()
 
+print("ready", flush=True)
+sys.stdin.readline()
 asyncio.run(main())
 """
 
@@ -437,6 +483,8 @@ async def main():
         taken.append(time.time())
     print(json.dumps(taken))
 
+print("ready", flush=True)
+sys.stdin.readline()
 asyncio.run(main())
 """
 
@@ -444,9 +492,13 @@ asyncio.run(main())
 async def run_three(script: str, url: str) -> list[str]:
     workers = [await asyncio.create_subprocess_exec(
         sys.executable, "-c", script, url,
-        stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE)
+        stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE,
+        stderr=asyncio.subprocess.PIPE)
         for _ in range(3)]
-    said = [await w.communicate() for w in workers]
+    # Python starts slowly and unevenly: all three are up before any may begin.
+    for w in workers:
+        assert (await w.stdout.readline()).strip() == b"ready"
+    said = await asyncio.gather(*(w.communicate(b"go\n") for w in workers))
     assert all(w.returncode == 0 for w in workers), [e.decode()[-500:] for _, e in said]
     return [out.decode().strip() for out, _ in said]
 

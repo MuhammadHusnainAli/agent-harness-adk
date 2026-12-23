@@ -241,8 +241,8 @@ class SQLJobStore(JobStore):
 
     What a worker asks — what is due, whose lease ran out — is answered from
     indexed columns; the job itself is one JSON document beside them. A save
-    only matches the version it expects, and is confirmed by reading back the
-    mark it left, as the SQL session store does.
+    only matches the version it expects, and went in if it changed a row, as in
+    the SQL session store.
     """
 
     def __init__(self, database: Any, *, table: str = "agent_jobs") -> None:
@@ -309,11 +309,16 @@ class SQLJobStore(JobStore):
                                        (job.id,)):
                     raise
                 return False
+            return True
         else:
-            await db._execute(
+            changed = await db._execute(
                 db._q(f"UPDATE {t} SET status = ?, available = ?, lease = ?, "
                       "created = ?, version = ?, rev = ?, payload = ? "
                       "WHERE id = ? AND version = ?"), (*values, job.id, expect))
+            # The row count is the answer. Reading our mark back is not: another
+            # process may have written on top of a write that did go in.
+            if changed is not None:
+                return changed == 1
         rows = await db._fetch(db._q(f"SELECT rev FROM {t} WHERE id = ?"), (job.id,))
         return bool(rows) and rows[0]["rev"] == rev
 

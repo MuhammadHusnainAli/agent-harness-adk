@@ -431,8 +431,10 @@ mod tests {
         let p = &message["process"];
         let command = p["args"][2].as_str().unwrap_or("").to_string();
         let env: BTreeMap<String, String> = serde_json::from_value(p["envs"].clone()).unwrap_or_default();
+        // E2B's home directory is not on the machine the tests run on.
+        let cwd = p["cwd"].as_str().filter(|c| *c != "/home/user");
         let (code, out, err) = if real {
-            let ran = run_process(vec!["sh".into(), "-c".into(), script(&command, p["cwd"].as_str(), &env)], None, 30.0).await.unwrap().unwrap();
+            let ran = run_process(vec!["sh".into(), "-c".into(), script(&command, cwd, &env)], None, 30.0).await.unwrap().unwrap();
             (ran.0, ran.1, ran.2)
         } else {
             (command.strip_prefix("exit ").and_then(|n| n.parse().ok()).unwrap_or(0), command.into_bytes(), Vec::new())

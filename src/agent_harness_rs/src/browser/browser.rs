@@ -50,6 +50,9 @@ use crate::toolkits::openapi::py_repr;
 use crate::toolkits::search::{domain, fmt_g, matches};
 use crate::types::MediaBlock;
 
+/// How long a browser gets to start. A cold one on a busy machine is slow.
+const START_TIMEOUT: Duration = Duration::from_secs(60);
+
 const NAMES: [&str; 9] = ["google-chrome", "google-chrome-stable", "chromium", "chromium-browser", "chrome", "microsoft-edge", "microsoft-edge-stable", "msedge", "brave-browser"];
 const PATHS: [&str; 7] = [
     "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome",
@@ -715,7 +718,7 @@ impl Browser {
         // Whatever happens to this browser object, the process does not outlive it.
         self.state().proc = Some(Launched { child, profile: o.user_data_dir.is_none().then(|| profile.clone()) });
 
-        let deadline = Instant::now() + Duration::from_secs(20);
+        let deadline = Instant::now() + START_TIMEOUT;
         while Instant::now() < deadline {
             if !self.state().proc.as_mut().is_some_and(Launched::alive) {
                 break;

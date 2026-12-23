@@ -67,22 +67,24 @@ class SQLiteMemory(SQLMemoryStore):
                     raise
                 time.sleep(random.uniform(0.005, 0.03))
 
-    def _run(self, sql: str, params: tuple[Any, ...], fetch: bool) -> list[dict]:
+    def _run(self, sql: str, params: tuple[Any, ...],
+             fetch: bool) -> tuple[list[dict], int]:
         conn = self._connect()
         cursor = conn.execute(sql, params)
         rows = [dict(r) for r in cursor.fetchall()] if fetch else []
+        changed = cursor.rowcount
         conn.commit()
         cursor.close()
-        return rows
+        return rows, changed
 
-    async def _execute(self, sql: str, params: tuple[Any, ...] = ()) -> None:
+    async def _execute(self, sql: str, params: tuple[Any, ...] = ()) -> int:
         async with self._lock:
-            await asyncio.to_thread(self._run, sql, params, False)
+            return (await asyncio.to_thread(self._run, sql, params, False))[1]
 
     async def _fetch(self, sql: str,
                      params: tuple[Any, ...] = ()) -> list[dict[str, Any]]:
         async with self._lock:
-            return await asyncio.to_thread(self._run, sql, params, True)
+            return (await asyncio.to_thread(self._run, sql, params, True))[0]
 
     async def _upsert_doc(self, key: str, name: str, namespace: str, text: str,
                           updated: float) -> None:

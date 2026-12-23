@@ -41,7 +41,9 @@ class SQLMemoryStore(MemoryStore):
 
     # ---- what a dialect must provide --------------------------------------
     @abstractmethod
-    async def _execute(self, sql: str, params: tuple[Any, ...] = ()) -> None: ...
+    async def _execute(self, sql: str, params: tuple[Any, ...] = ()) -> int | None:
+        """Run a statement. Returns how many rows it changed, or None when the
+        driver cannot say; a compare-and-set needs to know whether it won."""
 
     @abstractmethod
     async def _fetch(self, sql: str,

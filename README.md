@@ -3095,11 +3095,13 @@ writes, spends or sends.
 
 ## Status
 
-0.1.0 — the first release. The public API above is what we intend to keep.
-Changes are recorded in [CHANGELOG.md](CHANGELOG.md).
+0.3.0. Changes are recorded in [CHANGELOG.md](CHANGELOG.md).
 
-Not in this release: provider-side batch APIs. OCR, PDF and
-DOCX parsing work through an optional install each rather than shipping in the
+The same library for Rust is [`agent-harness-adk`](https://crates.io/crates/agent-harness-adk)
+on crates.io, released under the same version number. Its
+[README](src/agent_harness_rs/README.md) lists what it does not have yet.
+
+OCR, PDF and DOCX parsing work through an optional install each rather than shipping in the
 default dependency set.
 
 ## Licence
