@@ -879,6 +879,19 @@ async def test_a_tool_the_agent_may_not_use_is_refused_to_the_model_too(monkeypa
     assert events[-1].type == "turn_end"
 
 
+async def test_realtime_words_go_through_the_agents_own_guardrails(monkeypatch):
+    monkeypatch.setenv("OPENAI_API_KEY", "sk-test")
+    agent = booking_agent(guardrails={
+        "input": lambda text: text.replace("booking", "table"),
+        "output": lambda text: (False, "not over the phone")})
+    line = Line(openai_model)
+    voice = RealtimeAgent(agent, connect=line.connect, linger=5, rate=RATE)
+    events = [e async for e in voice.run(call_in())]
+    assert any(e.type == "error" and "not over the phone" in e.text for e in events)
+    assert [m.text for m in voice.history] == [
+        "Do I have a table?", "[withheld by guardrail <lambda>]"]
+
+
 async def test_speaking_over_a_realtime_answer_is_reported_and_remembered(monkeypatch):
     monkeypatch.setenv("OPENAI_API_KEY", "sk-test")
 

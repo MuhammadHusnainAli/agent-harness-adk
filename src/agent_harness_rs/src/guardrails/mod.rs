@@ -1,8 +1,14 @@
-//! Guardrails, in two halves.
+//! Guardrails, in three parts.
 //!
 //! **Content** — [`Guardrails`] runs pattern rules over anything entering or
 //! leaving an agent: API keys redacted, private keys blocked, injection attempts
 //! flagged, oversized payloads trimmed. It is harness-wide by default.
+//!
+//! **Your own functions** — `AgentGuardrails::default().input(..).output(..)`
+//! passes what comes in and what goes out through any function: return nothing
+//! to let it through, a string to replace it, or `(false, "why")` to refuse it.
+//! See [`functions`]. [`HTTPGuard`] and [`GRPCGuard`] ask a service of yours
+//! instead: see [`remote`].
 //!
 //! **Behaviour** — [`AgentGuardrails`] is per agent: which tools it may touch,
 //! and what has to be true of its answer before that answer is accepted. A
@@ -25,7 +31,9 @@ pub mod agent;
 pub mod checks;
 pub mod detectors;
 pub mod engine;
+pub mod functions;
 pub mod llm;
+pub mod remote;
 pub mod rules;
 pub mod standard;
 
@@ -35,6 +43,10 @@ pub use rules::{Action, INJECTION_RULES, Rule, SECRET_RULES};
 // behaviour
 pub use agent::{AgentGuardrails, CheckResult, GuardrailOptions, GuardrailReport, OnViolation};
 pub use checks::{Check, CompletionContext, Verdict, Violation};
+// your own functions, on the text
+pub use functions::{Guard, GuardContext, GuardOutcome, GuardVerdict, guardrail_names, register};
+// and in a service of your own
+pub use remote::{GRPCGuard, HTTPGuard};
 // checks
 pub use checks::{
     Custom, ForbidTools, MaxCost, MaxSteps, MinLength, MustInclude, MustMatch, MustNotInclude, NoPlaceholders, RequireCitation, RequireJSON, RequireStructured,

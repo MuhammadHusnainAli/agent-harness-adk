@@ -81,8 +81,9 @@ class BatchJob:
                 result.usage = answer.usage
                 result.stop_reason = answer.stop_reason
                 try:
-                    result.output = agent.content_guardrails.check(
-                        answer.text, where="output", label=agent.name)
+                    result.output = await agent.guard_text(
+                        answer.text, "output", label=agent.name, run_id=result.run_id,
+                        result=result)
                 except Exception as exc:  # a guardrail that trips is this answer's error
                     result.error = f"{type(exc).__name__}: {exc}"
                     result.stop_reason = "error"
@@ -113,7 +114,7 @@ async def submit_batch(agent: Any, tasks: Mapping[str, str] | Sequence[str], *,
     run_id = new_id("batch")
     requests: list[tuple[str, CompletionRequest]] = []
     for key, task in items:
-        text = agent.content_guardrails.check(str(task), where="input", label="task")
+        text = await agent.guard_text(str(task), "input", label="task", run_id=run_id)
         system = await agent.assembler.build(query=text)
         request = CompletionRequest(
             model=model, messages=[Message.user(text)], system=system,

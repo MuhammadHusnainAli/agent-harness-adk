@@ -236,6 +236,9 @@ pub(crate) struct Relay {
     pub trail: Option<Vec<Value>>,
     /// The todo list and source ledger of the agent that last had one.
     pub notebook: Option<Arc<crate::modes::Notebook>>,
+    /// The task as the first agent's guardrails passed it. What they rewrote
+    /// must not come back with the next agent.
+    pub task: Option<String>,
 }
 
 impl Relay {

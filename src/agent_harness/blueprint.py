@@ -237,12 +237,12 @@ class Blueprint(BaseModel):
         if value is None:
             return None
         if isinstance(value, dict):
-            return value
+            return _import_guards(value)
         if value not in self.guardrails:
             raise ConfigurationError(
                 f"guardrails {value!r} are not defined; known: "
                 f"{', '.join(sorted(self.guardrails)) or 'none'}")
-        return self.guardrails[value]
+        return _import_guards(self.guardrails[value])
 
     def _tools(self, wanted: list[str] | None,
                registry: ToolRegistry) -> list[Tool]:
@@ -492,6 +492,32 @@ class Blueprint(BaseModel):
 
 def _import_tool(path: str) -> Tool:
     """Import a tool named as `package.module:name` or `package.module.name`."""
+    found = _import(path)
+    return found if isinstance(found, Tool) else Tool(found)
+
+
+def _import_guards(rails: dict[str, Any]) -> dict[str, Any]:
+    """`input` and `output` functions given as import paths, imported, and guard
+    services given by url. Plain names are left for `AgentGuardrails`, which knows
+    the registered ones."""
+    from .guardrails.remote import guard_from_config
+
+    def one(item: Any) -> Any:
+        if isinstance(item, dict) or (
+                isinstance(item, str) and item.startswith(("http://", "https://"))):
+            return guard_from_config(item)
+        return _import(item) if isinstance(item, str) and ":" in item else item
+
+    out = dict(rails)
+    for place in ("input", "output"):
+        if place in out:
+            items = out[place] or []
+            out[place] = [one(i) for i in (
+                [items] if isinstance(items, (str, dict)) else items)]
+    return out
+
+
+def _import(path: str) -> Any:
     module_name, _, attribute = path.partition(":")
     if not attribute:
         module_name, _, attribute = path.rpartition(".")
@@ -502,4 +528,4 @@ def _import_tool(path: str) -> Tool:
     found = getattr(module, attribute, None)
     if found is None:
         raise ConfigurationError(f"{module_name} has no {attribute!r}")
-    return found if isinstance(found, Tool) else Tool(found)
+    return found

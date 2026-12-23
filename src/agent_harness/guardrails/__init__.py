@@ -1,8 +1,13 @@
-"""Guardrails, in two halves.
+"""Guardrails, in three parts.
 
 **Content** — `Guardrails` runs pattern rules over anything entering or leaving
 an agent: API keys redacted, private keys blocked, injection attempts flagged,
 oversized payloads trimmed. It is harness-wide by default.
+
+**Your own functions** — `Agent(guardrails={"input": [...], "output": [...]})`
+passes what comes in and what goes out through any Python function: return
+nothing to let it through, a string to replace it, or `(False, "why")` to refuse.
+`HTTPGuard` and `GRPCGuard` ask a service of yours instead.
 
 **Behaviour** — `AgentGuardrails` is per agent: which tools it may touch, and
 what has to be true of its answer before that answer is accepted. A failed check
@@ -49,7 +54,15 @@ from .detectors import (
     shannon_entropy,
 )
 from .engine import Guardrails
+from .functions import (
+    GuardContext,
+    GuardFunction,
+    GuardOutcome,
+    guardrail,
+    guardrail_names,
+)
 from .llm import POLICIES, LLMGuard, LLMVerdict
+from .remote import GRPCGuard, HTTPGuard
 from .rules import INJECTION_RULES, SECRET_RULES, Action, Rule
 from .standard import (
     DetectorCheck,
@@ -71,6 +84,15 @@ __all__ = [
     # behaviour
     "AgentGuardrails",
     "OnViolation",
+    # your own functions, on the text
+    "GuardContext",
+    "GuardFunction",
+    "GuardOutcome",
+    "guardrail",
+    "guardrail_names",
+    # and in a service of your own
+    "HTTPGuard",
+    "GRPCGuard",
     "CompletionContext",
     "Violation",
     "Check",

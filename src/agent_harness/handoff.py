@@ -223,6 +223,9 @@ class Relay:
     trail: list[dict[str, Any]] | None = None
     #: The todo list and source ledger of the agent that last had one.
     notebook: Any = None
+    #: The task as the first agent's guardrails passed it. What they rewrote
+    #: must not come back with the next agent.
+    task: str | None = None
 
     def attach(self, session: Any) -> None:
         self.session = session

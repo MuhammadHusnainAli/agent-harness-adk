@@ -71,6 +71,9 @@ from .guardrails import (
     ForbidTools,
     Grounded,
     GroundednessDetector,
+    GRPCGuard,
+    GuardContext,
+    HTTPGuard,
     InjectionDetector,
     LLMGuard,
     LLMVerdict,
@@ -95,6 +98,7 @@ from .guardrails import (
     SecretDetector,
     ToxicityDetector,
     Violation,
+    guardrail,
 )
 from .handoff import Handoff
 from .harness import Harness
@@ -245,7 +249,7 @@ from .types import (
 )
 from .versioning import AgentVersion
 
-__version__ = "0.3.0"
+__version__ = "0.3.1"
 
 # MCP pulls in the HTTP stack, and most agents never touch it — so it loads on
 # first use. `from agent_harness import MCPServer` still works. Governance is
@@ -419,6 +423,10 @@ __all__ = [
     "AgentEntry",
     # guardrails
     "AgentGuardrails",
+    "GuardContext",
+    "guardrail",
+    "HTTPGuard",
+    "GRPCGuard",
     "CompletionContext",
     "Violation",
     "Check",

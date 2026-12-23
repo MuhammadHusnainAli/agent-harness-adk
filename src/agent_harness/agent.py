@@ -42,6 +42,7 @@ from .errors import (
 )
 from .guardrails import AgentGuardrails
 from .guardrails.checks import CompletionContext
+from .guardrails.functions import GuardContext, GuardOutcome, withheld
 from .handoff import Handoff, Relay
 from .harness import Harness
 from .llm_providers import resolve_provider
@@ -197,6 +198,18 @@ CONTRACT = (
 )
 
 
+def _reword(history: list[Message], said: str, instead: str) -> None:
+    """Put `instead` where the assistant said `said`, tool calls left alone."""
+    for n, message in enumerate(history):
+        if message.role != "assistant" or not said or message.text != said:
+            continue
+        # A copy: the message itself may be held elsewhere, by a recording or a cache.
+        content: list[Any] = [b for b in message.content if not isinstance(b, TextBlock)]
+        at = next(i for i, b in enumerate(message.content) if isinstance(b, TextBlock))
+        content.insert(at, TextBlock(text=instead))
+        history[n] = message.model_copy(update={"content": content})
+
+
 class Agent:
     """One accountable agent: a model, a prompt, its tools, and its sub-agents."""
 
@@ -239,7 +252,7 @@ class Agent:
         harness: Harness | None = None,
         hooks: HookEngine | None = None,
         policy: PolicyGate | None = None,
-        guardrails: AgentGuardrails | Iterable[Any] | None = None,
+        guardrails: AgentGuardrails | dict[str, Any] | Iterable[Any] | None = None,
         identity: Any = None,
         budget: Budget | None = None,
         max_steps: int | None = None,
@@ -1004,6 +1017,48 @@ class Agent:
             return self.guardrails.content
         return self.harness.guardrails
 
+    async def _guard_functions(self, where: Any, text: str, *, run_id: str = "",
+                               task: str = "", result: Any = None) -> GuardOutcome:
+        """This agent's own `input` or `output` functions, on one text. What they
+        refuse is written down; what to do about it is the caller's."""
+        rails = self.guardrails
+        if rails is None or not text or not (
+                rails.input if where == "input" else rails.output):
+            return GuardOutcome(text)
+        outcome = await rails.check_text(text, GuardContext(
+            agent=self.name, where=where, task=task or (text if where == "input" else ""),
+            run_id=run_id, result=result,
+            user_id=self.trace.user_id if self.trace is not None else None,
+            tenant_id=self.trace.tenant_id if self.trace is not None else None))
+        if outcome.violations:
+            said = "; ".join(v.line() for v in outcome.violations)
+            await self.harness.journal.write("guardrail", said, agent=self.name,
+                                             run_id=run_id)
+            self.harness.audit.record(
+                self.name, "guardrail", target=where, decision=rails.on_violation,
+                run_id=run_id, unmet=[v.check for v in outcome.violations])
+        return outcome
+
+    def _refusal(self, where: str, outcome: GuardOutcome) -> GuardrailTripped | None:
+        """The error for a refused text; None when it may go on."""
+        rails = self.guardrails
+        if not outcome.violations or rails is None or rails.on_violation == "warn":
+            return None
+        first = outcome.violations[0]
+        return GuardrailTripped(f"guardrail {first.check!r} refused this {where}: "
+                                f"{first.line()}", rule=first.check, where=where)
+
+    async def guard_text(self, text: str, where: Any, *, run_id: str = "",
+                         label: str = "", task: str = "", result: Any = None) -> str:
+        """Pass one text through this agent's functions, then the text rules.
+        Returns what may go on, or raises `GuardrailTripped`."""
+        outcome = await self._guard_functions(where, text, run_id=run_id, task=task,
+                                              result=result)
+        refused = self._refusal(where, outcome)
+        if refused is not None:
+            raise refused
+        return self.content_guardrails.check(outcome.text, where=where, label=label)
+
     def _default_window(self) -> int:
         from .llm_providers.base import model_info
 
@@ -1223,6 +1278,8 @@ class Agent:
         final: RunResult | None = None
         while True:
             final = None
+            if segments and relay.task is not None:
+                task_text = relay.task
             async for event in agent._drive(task if not segments else task_text,
                                             token_stream=token_stream,
                                             _relay=relay, **call):
@@ -1299,13 +1356,30 @@ class Agent:
         # only the history to carry on from.
         takeover = relay is not None and relay.takeover
         run_id = run_id or new_id("run")
+        # The agent's own input functions come before everything: what they
+        # refuse reaches no model, no log and no session.
+        refused: GuardrailTripped | None = None
+        noted: list[str] = []
+        if (self.guardrails is not None and self.guardrails.input
+                and not takeover and not resuming):
+            given = task if isinstance(task, Message) else Message.user(str(task))
+            seen = await self._guard_functions("input", given.text, run_id=run_id)
+            refused = self._refusal("input", seen)
+            noted = [v.line() for v in seen.violations]
+            if refused is not None:
+                seen.text = withheld(refused.rule)
+            if seen.text != given.text:
+                task = Message.user(seen.text)
+                task.content.extend(given.media)
         # The way of working for this run. A mode that chooses its depth per
         # task chooses it now, and the run takes that depth's steps, model,
         # spend and instructions — where the agent did not say otherwise.
         profile = self.mode
         choosing = profile is not None and profile.auto
         depth_reason, chose_usage = "", None
-        if choosing:
+        if choosing and refused is not None:
+            level, profile = "balanced", profile.at("balanced")
+        elif choosing:
             if resuming and getattr(_resume, "depth", ""):
                 level, depth_reason = _resume.depth, "kept from before the pause"
             else:
@@ -1352,6 +1426,7 @@ class Agent:
         attached = [*task_message.media, *attachments]
 
         result = RunResult(agent=self.name, run_id=run_id, session_id=session_obj.id)
+        result.violations = noted
         if chose_usage is not None:
             result.usage += chose_usage          # what choosing the depth cost
         if profile is not None:
@@ -1443,6 +1518,8 @@ class Agent:
             if not takeover and not resuming:
                 # What a takeover continues was checked by the agent it came to.
                 try:
+                    if refused is not None:
+                        raise refused
                     task_text = self.content_guardrails.check(
                         task_text, where="input", label="task")
                 except GuardrailTripped as exc:
@@ -1451,6 +1528,8 @@ class Agent:
                     yield StreamEvent(type="run_end", agent=self.name,
                                       data={"result": result})
                     return
+                if relay is not None:
+                    relay.task = task_text
 
             task_message = Message.user(task_text)
             if not takeover and not resuming:
@@ -1485,6 +1564,35 @@ class Agent:
             mode_retries = profile.retries if profile else 0
             reported = notebook.revision if notebook is not None else 0
             final_text = ""
+            # With output functions, nothing the model says is shown before they
+            # have passed it: tokens are held, and the answer is sent whole.
+            holding = self.guardrails is not None and bool(self.guardrails.output)
+            closed = False
+            refusals: dict[str, str] = {}        # what was said and refused, by whom
+            rewordings: dict[str, str] = {}      # what was said, and what it became
+            unsaved: Checkpoint | None = None    # an answer nobody has passed yet
+
+            def as_kept(said_so_far: list[Message]) -> list[Message]:
+                """A copy fit to be written down: refused text is not in it."""
+                copy = list(said_so_far)
+                for said, instead in {**rewordings, **{
+                        s: withheld(rule) for s, rule in refusals.items()}}.items():
+                    _reword(copy, said, instead)
+                return copy
+
+            async def partial(text: str) -> str:
+                """Unfinished work handed back when a run is cut short. It is
+                checked like an answer; what is refused is left out."""
+                if not text:
+                    return text
+                try:
+                    return await self.guard_text(text, "output", run_id=run_id,
+                                                 label=self.name, task=task_text,
+                                                 result=result)
+                except GuardrailTripped as exc:
+                    refusals[text] = exc.rule
+                    result.warnings.append(f"the unfinished answer is withheld: {exc}")
+                    return ""
 
             try:
                 if started.blocked:
@@ -1499,8 +1607,9 @@ class Agent:
                         attached, self.provider, model, speech=harness.speech)
                     for block in ready:
                         if isinstance(block, TextBlock):
-                            block.text = self.content_guardrails.check(
-                                block.text, where="input", label="attachment")
+                            block.text = await self.guard_text(
+                                block.text, "input", label="attachment",
+                                run_id=run_id, task=task_text)
                     task_message.content[:0] = ready
                     harness.audit.record(
                         self.name, "attachments", target=str(len(ready)),
@@ -1529,6 +1638,11 @@ class Agent:
                         ) from None
                 first_step = _resume.step if resuming else 1
                 for step in range(first_step, steps_allowed + 1):
+                    if unsaved is not None:
+                        # The last answer was sent back, so what becomes of it is known.
+                        unsaved.messages = as_kept(unsaved.messages)
+                        await harness.checkpoints.save(unsaved)
+                        unsaved = None
                     harness.control.check(f"{self.name} step {step}")
                     guard.step()
                     result.steps = step
@@ -1543,7 +1657,7 @@ class Agent:
                     if _durable is not None and not finishing:
                         # Everything up to this step is kept, so a worker that
                         # takes the run over starts here and repeats nothing.
-                        await _durable(stage="ready", step=step, history=history,
+                        await _durable(stage="ready", step=step, history=as_kept(history),
                                        usage=(_resume.usage + result.usage
                                               if resuming else result.usage),
                                        notebook=notebook, session=session_obj,
@@ -1606,7 +1720,7 @@ class Agent:
                                                               run_id=run_id):
                             if event.type == "step_end" and "response" in event.data:
                                 response = event.data["response"]
-                            else:
+                            elif not (holding and event.type in ("text", "thinking")):
                                 yield event
                         if response is None:  # a provider that yielded no response
                             raise ProviderError("no response from the model",
@@ -1638,18 +1752,22 @@ class Agent:
                                     notebook.saw(block.text)
 
                         if harness.checkpoints.should_save(step):
-                            await harness.checkpoints.save(Checkpoint(
+                            unsaved = Checkpoint(
                                 run_id=run_id, step=step, agent=self.name,
-                                session_id=session_obj.id, messages=history,
+                                session_id=session_obj.id, messages=as_kept(history),
                                 usage=result.usage,
-                            ))
-
+                            )
                         calls = response.tool_uses
+                        if unsaved is not None and calls:
+                            # Without tools it is an answer, and waits for the
+                            # guardrails: what they refuse is not written down.
+                            await harness.checkpoints.save(unsaved)
+                            unsaved = None
                         if _durable is not None and calls:
                             # The model's choice is kept before the tools run:
                             # taken over now, only these tools run again.
                             await _durable(stage="decided", step=step,
-                                           history=history,
+                                           history=as_kept(history),
                                            usage=(_resume.usage + result.usage
                                                   if resuming else result.usage),
                                            notebook=notebook, session=session_obj,
@@ -1759,7 +1877,37 @@ class Agent:
                     violations = await self._check_completion(final_text, result)
                     # Always reassigned, so a successful retry clears what the
                     # previous attempt failed on.
-                    result.violations = [*unmet, *(v.line() for v in violations)]
+                    result.violations = [*noted, *unmet,
+                                         *(v.line() for v in violations)]
+                    broken = False
+                    if holding and (not violations
+                                    or self.guardrails.on_violation == "warn"):
+                        # The answer as it will be delivered, sources and all.
+                        whole = (profile.close(final_text, notebook)
+                                 if profile is not None and self.output_type is None
+                                 else final_text)
+                        made = await self._guard_functions(
+                            "output", whole, run_id=run_id, task=task_text,
+                            result=result)
+                        said, broken = made.violations, made.broken
+                        violations = [*violations, *said]
+                        result.violations += [v.line() for v in said]
+                        refused = self._refusal("output", made)
+                        if refused is not None:
+                            refusals[final_text] = refused.rule
+                            if not (self.guardrails.on_violation == "retry"
+                                    and guard_retries > 0 and not broken):
+                                raise refused
+                        else:
+                            if made.text != whole:
+                                # The conversation keeps what was delivered.
+                                rewordings[final_text] = made.text
+                                if self.output_type is not None:
+                                    result.data, problem = self._parse_output(made.text)
+                                    if problem:
+                                        raise OutputContractError(
+                                            "after the output guardrails, " + problem)
+                            final_text, closed = made.text, True
                     if violations:
                         rails = self.guardrails
                         if rails is None:  # pragma: no cover - defensive
@@ -1795,18 +1943,23 @@ class Agent:
                     )
 
                 if result.stop_reason == "approval":
-                    result.output = self.content_guardrails.check(
-                        last_text or (
-                            f"Waiting for an answer: {paused.describe()}."
-                            if all(c.kind == "question" for c in paused.calls)
-                            else f"Waiting for approval: {paused.describe()}."),
-                        where="output", label=self.name)
+                    result.output = await partial(last_text) or await partial(
+                        f"Waiting for an answer: {paused.describe()}."
+                        if all(c.kind == "question" for c in paused.calls)
+                        else f"Waiting for approval: {paused.describe()}.")
                 elif result.stop_reason != "handoff":
-                    if profile is not None and self.output_type is None:
+                    if profile is not None and self.output_type is None and not closed:
                         final_text = profile.close(final_text, notebook)
-                    final_text = self.content_guardrails.check(
-                        final_text, where="output", label=self.name)
+                    try:
+                        final_text = self.content_guardrails.check(
+                            final_text, where="output", label=self.name)
+                    except GuardrailTripped as exc:
+                        refusals[final_text] = refusals[last_text] = exc.rule
+                        raise
                     result.output = final_text
+                if holding and token_stream and result.output:
+                    yield StreamEvent(type="text", agent=self.name, step=result.steps,
+                                      text=result.output)
 
             except BudgetExceeded as exc:
                 # A budget is a ceiling, not a failure. By default the run ends
@@ -1814,11 +1967,15 @@ class Agent:
                 # it stopped, so the caller (often a parent agent) gets an answer
                 # rather than an exception.
                 if guard.budget.on_exceed == "stop":
-                    partial = final_text or last_text or result.output
-                    if profile is not None and self.output_type is None:
-                        partial = profile.close(partial, notebook)
-                    result.output = self.content_guardrails.check(
-                        partial, where="output", label=self.name)
+                    so_far = final_text or last_text or result.output
+                    if profile is not None and self.output_type is None and not closed:
+                        so_far = profile.close(so_far, notebook)
+                    result.output = await partial(so_far)
+                    if not result.output and last_text and so_far != last_text:
+                        refusals.setdefault(last_text, refusals.get(so_far, "output"))
+                    if holding and token_stream and result.output:
+                        yield StreamEvent(type="text", agent=self.name,
+                                          step=result.steps, text=result.output)
                     result.output = (result.output + self._budget_note(exc)).strip()
                     result.stop_reason = "budget"
                     result.budget_exceeded = exc.kind or "budget"
@@ -1834,7 +1991,7 @@ class Agent:
                 else:
                     result.error = f"{type(exc).__name__}: {exc}"
                     result.stop_reason = "error"
-                    result.output = result.output or final_text or last_text
+                    result.output = result.output or await partial(final_text or last_text)
                     await harness.hooks.emit("error", agent=self.name,
                                              run_id=run_id, error=exc)
                     yield StreamEvent(type="error", agent=self.name,
@@ -1845,7 +2002,8 @@ class Agent:
                     ConfigurationError) as exc:
                 result.error = f"{type(exc).__name__}: {exc}"
                 result.stop_reason = "stopped" if isinstance(exc, StopRequested) else "error"
-                result.output = result.output or final_text or last_text
+                if not (isinstance(exc, GuardrailTripped) and exc.where == "output"):
+                    result.output = result.output or await partial(final_text or last_text)
                 await self.hooks.emit("error", agent=self.name, run_id=run_id,
                                          error=exc)
                 await harness.journal.write("error", result.error, agent=self.name,
@@ -1864,6 +2022,17 @@ class Agent:
                 steps=result.steps, cost_usd=result.cost_usd,
                 stop_reason=result.stop_reason,
             )
+            # Kept while the agent put it right; not kept with the conversation.
+            rewordings.update({said: withheld(rule) for said, rule in refusals.items()})
+            for said, instead in rewordings.items():
+                _reword(history, said, instead)
+                if memory is not None:
+                    _reword(memory.session.messages, said, instead)
+            if unsaved is not None:
+                unsaved.messages = as_kept(unsaved.messages)
+                await harness.checkpoints.save(unsaved)
+            if paused is not None:
+                paused.messages = as_kept(paused.messages)
             result.messages = history
             session_obj.messages = [*earlier, *history]
             session_obj.usage += result.usage

@@ -47,7 +47,8 @@ use serde_json::{Map, Value, json};
 use crate::attachments::prepare_attachments;
 use crate::context::{ContextAssembler, ContextCompactor, Summarizer, close_open_tool_calls};
 use crate::errors::{Error, ProviderError, ProviderErrorKind, Result};
-use crate::guardrails::{AgentGuardrails, CompletionContext, Guardrails, OnViolation};
+use crate::guardrails::functions::withheld;
+use crate::guardrails::{AgentGuardrails, CompletionContext, GuardContext, GuardOutcome, Guardrails, OnViolation, Violation};
 use crate::handoff::{Handoff, Relay, active_holder, not_an_agent};
 use crate::harness::Harness;
 use crate::llm_providers::base::{CompletionRequest, Provider, model_info, response_from_event};
@@ -62,7 +63,8 @@ use crate::skills::SkillRegistry;
 use crate::subagents::{SubAgentFactory, SubAgentSpec};
 use crate::tools::{Permission, RunScope, Tool, ToolContext, ToolRegistry};
 use crate::types::{
-    ContentBlock, HandoffRecord, Message, ModelResponse, RunResult, StopReason, StreamEvent, StreamEventType, ToolCall, ToolOutcome, ToolUseBlock, new_id,
+    ContentBlock, HandoffRecord, Message, ModelResponse, Role, RunResult, StopReason, StreamEvent, StreamEventType, ToolCall, ToolOutcome, ToolUseBlock,
+    new_id,
 };
 use crate::versioning::AgentVersion;
 
@@ -1195,6 +1197,29 @@ fn ev(kind: StreamEventType, agent: &str, step: u32) -> StreamEvent {
     StreamEvent::new(kind).with_step(agent, step)
 }
 
+/// Put `instead` where the assistant said `said`, tool calls left alone.
+fn reword(history: &mut [Message], said: &str, instead: &str) {
+    for message in history.iter_mut().filter(|m| !said.is_empty() && m.role == Role::Assistant && m.text() == said) {
+        let mut first = true;
+        message.content.retain_mut(|block| match block {
+            ContentBlock::Text(t) if first => {
+                t.text = instead.to_string();
+                t.thought_signature = None; // it was for the other text
+                first = false;
+                true
+            }
+            ContentBlock::Text(_) => false,
+            _ => true,
+        });
+    }
+}
+
+fn reword_all(history: &mut [Message], rewordings: &IndexMap<String, String>) {
+    for (said, instead) in rewordings {
+        reword(history, said, instead);
+    }
+}
+
 fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
     m.lock().unwrap_or_else(|p| p.into_inner())
 }
@@ -1459,9 +1484,11 @@ impl Agent {
         assembler.build(tool_names, "")
     }
 
-    /// The text rules for this agent: its own if it has them, else the harness's.
-    pub(crate) fn content_guardrails(&self) -> crate::guardrails::Guardrails {
-        self.inner.content()
+    /// Pass one text through this agent's own `input` or `output` functions
+    /// (`place`), then the text rules. Returns what may go on, or
+    /// `GuardrailTripped`.
+    pub async fn guard_text(&self, text: &str, place: &str) -> Result<String> {
+        self.inner.guard_text(text, place, "", "", None).await
     }
 
     /// The agent's hooks, for the parts of the harness that act on its behalf.
@@ -2136,7 +2163,7 @@ impl Agent {
             let mut final_result: Option<RunResult>;
             loop {
                 final_result = None;
-                let message = if segments.is_empty() { task.clone() } else { Message::user(task_text.clone()) };
+                let message = if segments.is_empty() { task.clone() } else { Message::user(lock(&relay).task.clone().unwrap_or_else(|| task_text.clone())) };
                 let leg = agent.clone().drive(message, call.clone(), Internal { relay: Some(relay.clone()), notebook: base.notebook.clone(), resume: None, parent_span: base.parent_span.clone(), parent_run_id: base.parent_run_id.clone() }, token_stream).await;
                 let mut leg = match leg {
                     Ok(l) => l,
@@ -2288,18 +2315,32 @@ impl Agent {
             let memory = me.memory.clone();
             let content = me.content();
             // What a takeover continues was checked by the agent it came to.
+            // What the agent's own functions or the rules refuse reaches no
+            // model, no log and no session.
             let mut tripped: Option<Error> = None;
+            let mut noted: Vec<String> = vec![];
             let task_text = if takeover || resuming.is_some() {
                 task_text
             } else {
-                match content.check(&task_text, "input", "task") {
+                let seen = me.guard_functions("input", &task_text, &run_id, "", None).await;
+                noted = seen.violations.iter().map(Violation::line).collect();
+                let passed = match me.refusal("input", &seen) {
+                    Some(e) => Err(e),
+                    None => content.check(&seen.text, "input", "task"),
+                };
+                match passed {
                     Ok(t) => t,
                     Err(e) => {
+                        let rule = if let Error::GuardrailTripped { rule, .. } = &e { rule.clone() } else { String::new() };
                         tripped = Some(e);
-                        task_text
+                        withheld(&rule)
                     }
                 }
             };
+            result.violations = noted.clone();
+            if let Some(r) = relay.as_ref().filter(|_| !takeover && resuming.is_none()) {
+                lock(r).task = Some(task_text.clone());
+            }
             let mut task_message = Message::user(task_text.clone());
             let task_index = history.len();
             if !takeover && resuming.is_none() {
@@ -2356,6 +2397,14 @@ impl Agent {
             let mut mode_retries = profile.as_ref().map_or(0, |p| p.retries);
             let mut guard_retries = me.guardrails.as_ref().map_or(0, |g| g.max_retries);
             let mut files_before: Option<Snapshot> = None;
+            // With output functions, nothing the model says is shown before they
+            // have passed it: tokens are held, and the answer is sent whole.
+            let holding = me.guardrails.as_ref().is_some_and(|g| !g.output.is_empty());
+            let mut closed = false;
+            // What was said, and what is kept in its place.
+            let mut rewordings: IndexMap<String, String> = IndexMap::new();
+            // The checkpoint of an answer the guardrails have not passed yet.
+            let mut unsaved: Option<Checkpoint> = None;
             let scope = Arc::new(RunScope {
                 guard: Some(guard.clone()),
                 children: Mutex::new(vec![]),
@@ -2386,7 +2435,7 @@ impl Agent {
                     // Text made from a file passes the same input checks as anything else coming in.
                     for block in ready.iter_mut() {
                         if let ContentBlock::Text(t) = block {
-                            t.text = tri!('run, content.check(&t.text, "input", "attachment"));
+                            t.text = tri!('run, me.guard_text(&t.text, "input", &run_id, &task_text, None).await);
                         }
                     }
                     task_message.content.splice(0..0, ready);
@@ -2419,6 +2468,11 @@ impl Agent {
                 let mut finished = false;
                 while step < steps_allowed {
                     step += 1;
+                    if let Some(mut c) = unsaved.take() {
+                        // The last answer was sent back, so what becomes of it is known.
+                        reword_all(&mut c.messages, &rewordings);
+                        harness.checkpoints.save(c);
+                    }
                     tri!('run, harness.control.check(&format!("{} step {step}", me.name)));
                     tri!('run, guard.step());
                     result.steps = step;
@@ -2473,6 +2527,7 @@ impl Agent {
                         let mut calls = me.clone().model_events(request, step, token_stream, run_id.clone(), Some(run_span.clone()));
                         while let Some(item) = calls.next().await {
                             match tri!('run, item) {
+                                ModelBeat::Event(e) if holding && matches!(e.kind, StreamEventType::Text | StreamEventType::Thinking) => {}
                                 ModelBeat::Event(e) => yield Beat::Event(e),
                                 ModelBeat::Response(r) => response = Some(*r),
                             }
@@ -2498,16 +2553,23 @@ impl Agent {
                             m.with_session(|s| s.add_message(response.message.clone()));
                         }
                         if harness.checkpoints.should_save(step) {
-                            harness.checkpoints.save(Checkpoint {
+                            let mut c = Checkpoint {
                                 agent: me.name.clone(),
                                 session_id: session_obj.id.clone(),
                                 messages: history.clone(),
                                 usage: result.usage.clone(),
                                 ..Checkpoint::new(&run_id, step)
-                            });
+                            };
+                            reword_all(&mut c.messages, &rewordings);
+                            unsaved = Some(c);
                         }
 
                         let calls: Vec<ToolUseBlock> = response.tool_uses().into_iter().cloned().collect();
+                        // Without tools it is an answer, and waits for the
+                        // guardrails: what they refuse is not written down.
+                        if let Some(c) = unsaved.take_if(|_| !calls.is_empty()) {
+                            harness.checkpoints.save(c);
+                        }
                         (calls, Some(response))
                     };
                     if !calls.is_empty() {
@@ -2641,10 +2703,12 @@ impl Agent {
                         yield Beat::Event(ev(StreamEventType::StepEnd, &me.name, step));
                         continue;
                     }
-                    result.violations = unmet;
+                    result.violations = [noted.clone(), unmet].concat();
+                    let mut objected = false;
                     if let Some(rails) = me.guardrails.as_ref().filter(|g| g.has_checks()) {
                         let checked = rails.evaluate(&CompletionContext::from_run(me.name.clone(), final_text.clone(), &result)).await;
                         if !checked.passed() {
+                            objected = rails.on_violation != OnViolation::Warn;
                             result.violations.extend(checked.lines());
                             let joined = result.violations.join("; ");
                             harness.journal.write("guardrail", &joined, &me.name, &run_id, &result.trace_id, Map::new());
@@ -2665,6 +2729,41 @@ impl Agent {
                             }
                         }
                     }
+                    if let Some(rails) = me.guardrails.as_ref().filter(|_| holding && !objected) {
+                        // The answer as it will be delivered, sources and all.
+                        let whole = match (&profile, &me.output) {
+                            (Some(p), None) => p.close(&final_text, notebook.as_deref()),
+                            _ => final_text.clone(),
+                        };
+                        let made = me.guard_functions("output", &whole, &run_id, &task_text, Some(&result)).await;
+                        result.violations.extend(made.violations.iter().map(Violation::line));
+                        if let Some(e) = me.refusal("output", &made) {
+                            rewordings.insert(final_text.clone(), withheld(&made.violations[0].check));
+                            if rails.on_violation == OnViolation::Retry && guard_retries > 0 && !made.broken {
+                                guard_retries -= 1;
+                                history.push(Message::user(AgentGuardrails::feedback(&made.violations)));
+                                yield Beat::Event(ev(StreamEventType::StepEnd, &me.name, step));
+                                continue;
+                            }
+                            break 'run Err(e);
+                        }
+                        if made.text != whole {
+                            // The conversation keeps what was delivered.
+                            rewordings.insert(final_text.clone(), made.text.clone());
+                            if let Some(output) = &me.output {
+                                let again = extract_json(&made.text).ok_or_else(|| "no JSON object found in the reply".to_string());
+                                match again.and_then(|v| (output.validate)(&v).map(|_| v)) {
+                                    Ok(v) => result.data = v,
+                                    Err(problem) => {
+                                        result.data = Value::Null;
+                                        break 'run Err(Error::OutputContract(format!("after the output guardrails, {problem}")));
+                                    }
+                                }
+                            }
+                        }
+                        final_text = made.text;
+                        closed = true;
+                    }
                     result.stop_reason = response.stop_reason;
                     yield Beat::Event(ev(StreamEventType::StepEnd, &me.name, step));
                     finished = true;
@@ -2675,14 +2774,26 @@ impl Agent {
                 }
                 if result.stop_reason == StopReason::Approval {
                     let waiting = paused.as_ref().map(Approval::describe).unwrap_or_default();
-                    let said = if last_text.is_empty() { format!("Waiting for approval: {waiting}.") } else { last_text.clone() };
-                    result.output = tri!('run, content.check(&said, "output", &me.name));
+                    result.output = me.partial(&last_text, &run_id, &task_text, &mut result, &mut rewordings).await;
+                    if result.output.is_empty() {
+                        result.output = me.partial(&format!("Waiting for approval: {waiting}."), &run_id, &task_text, &mut result, &mut rewordings).await;
+                    }
                 } else if result.stop_reason != StopReason::Handoff {
-                    if let (Some(p), None) = (&profile, &me.output) {
+                    if let (Some(p), None, false) = (&profile, &me.output, closed) {
                         final_text = p.close(&final_text, notebook.as_deref());
                     }
-                    final_text = tri!('run, content.check(&final_text, "output", &me.name));
+                    final_text = match content.check(&final_text, "output", &me.name) {
+                        Ok(t) => t,
+                        Err(e) => {
+                            let rule = if let Error::GuardrailTripped { rule, .. } = &e { rule.clone() } else { String::new() };
+                            rewordings.insert(last_text.clone(), withheld(&rule));
+                            break 'run Err(e);
+                        }
+                    };
                     result.output = final_text.clone();
+                }
+                if holding && token_stream && !result.output.is_empty() {
+                    yield Beat::Event(StreamEvent { text: result.output.clone(), ..ev(StreamEventType::Text, &me.name, result.steps) });
                 }
                 Ok(())
             };
@@ -2694,10 +2805,17 @@ impl Agent {
                     // ends cleanly with what it produced and a note saying why.
                     if guard.budget.on_exceed == OnExceed::Stop {
                         let mut partial = [&final_text, &last_text, &result.output].into_iter().find(|t| !t.is_empty()).cloned().unwrap_or_default();
-                        if let (Some(p), None) = (&profile, &me.output) {
+                        if let (Some(p), None, false) = (&profile, &me.output, closed) {
                             partial = p.close(&partial, notebook.as_deref());
                         }
-                        let partial = content.check(&partial, "output", &me.name).unwrap_or_default();
+                        let so_far = partial;
+                        let partial = me.partial(&so_far, &run_id, &task_text, &mut result, &mut rewordings).await;
+                        if let (true, Some(kept)) = (partial.is_empty(), rewordings.get(&so_far).cloned()) {
+                            rewordings.entry(last_text.clone()).or_insert(kept);
+                        }
+                        if holding && token_stream && !partial.is_empty() {
+                            yield Beat::Event(StreamEvent { text: partial.clone(), ..ev(StreamEventType::Text, &me.name, result.steps) });
+                        }
                         result.output = format!("{partial}{}", budget_note(&kind, limit, spent)).trim().to_string();
                         result.stop_reason = StopReason::Budget;
                         result.budget_exceeded = Some(if kind.is_empty() { "budget".into() } else { kind.clone() });
@@ -2707,7 +2825,8 @@ impl Agent {
                         result.error = Some(format!("{}: {e}", e.kind_name()));
                         result.stop_reason = StopReason::Error;
                         if result.output.is_empty() {
-                            result.output = if final_text.is_empty() { last_text.clone() } else { final_text.clone() };
+                            let so_far = if final_text.is_empty() { &last_text } else { &final_text };
+                            result.output = me.partial(so_far, &run_id, &task_text, &mut result, &mut rewordings).await;
                         }
                         me.hooks.emit("error", &me.name, &run_id, result.steps, data(vec![("error", json!(e.to_string()))])).await;
                         yield Beat::Event(StreamEvent { text: result.error.clone().unwrap_or_default(), ..ev(StreamEventType::Error, &me.name, result.steps) });
@@ -2716,8 +2835,9 @@ impl Agent {
                 Err(e) => {
                     result.error = Some(format!("{}: {e}", e.kind_name()));
                     result.stop_reason = if matches!(e, Error::StopRequested(_)) { StopReason::Stopped } else { StopReason::Error };
-                    if result.output.is_empty() {
-                        result.output = if final_text.is_empty() { last_text.clone() } else { final_text.clone() };
+                    if result.output.is_empty() && !matches!(&e, Error::GuardrailTripped { place, .. } if place == "output") {
+                        let so_far = if final_text.is_empty() { &last_text } else { &final_text };
+                        result.output = me.partial(so_far, &run_id, &task_text, &mut result, &mut rewordings).await;
                     }
                     me.hooks.emit("error", &me.name, &run_id, result.steps, data(vec![("error", json!(e.to_string()))])).await;
                     yield Beat::Event(StreamEvent { text: result.error.clone().unwrap_or_default(), ..ev(StreamEventType::Error, &me.name, result.steps) });
@@ -2770,6 +2890,18 @@ impl Agent {
                     kept.extend(mine.iter().cloned());
                     session_obj.artifacts = kept;
                 }
+            }
+            // Kept while the agent put it right; not kept with the conversation.
+            reword_all(&mut history, &rewordings);
+            if let Some(m) = &memory {
+                m.with_session(|s| reword_all(&mut s.messages, &rewordings));
+            }
+            if let Some(p) = &mut paused {
+                reword_all(&mut p.messages, &rewordings);
+            }
+            if let Some(mut c) = unsaved.take() {
+                reword_all(&mut c.messages, &rewordings);
+                harness.checkpoints.save(c);
             }
             result.messages = history.clone();
             session_obj.messages = [earlier, history.clone()].concat();
@@ -2980,6 +3112,66 @@ impl AgentInner {
     /// The text rules for this agent: its own if it has them, else the harness's.
     fn content(&self) -> Guardrails {
         self.guardrails.as_ref().and_then(|g| g.content.clone()).unwrap_or_else(|| self.harness.guardrails.clone())
+    }
+
+    /// This agent's own `input` or `output` functions, on one text. What they
+    /// refuse is written down; what to do about it is the caller's.
+    async fn guard_functions(&self, place: &str, text: &str, run_id: &str, task: &str, result: Option<&RunResult>) -> GuardOutcome {
+        let nothing = GuardOutcome { text: text.to_string(), ..Default::default() };
+        let Some(rails) = self.guardrails.as_ref().filter(|g| !text.is_empty() && !(if place == "input" { &g.input } else { &g.output }).is_empty()) else {
+            return nothing;
+        };
+        let ctx = GuardContext {
+            agent: self.name.clone(),
+            place: place.into(),
+            task: if task.is_empty() && place == "input" { text } else { task }.to_string(),
+            run_id: run_id.into(),
+            user_id: self.trace.as_ref().and_then(|t| t.user_id.clone()),
+            tenant_id: self.trace.as_ref().and_then(|t| t.tenant_id.clone()),
+            result: result.cloned(),
+        };
+        let outcome = rails.check_text(text, &ctx).await;
+        if !outcome.violations.is_empty() {
+            let said = outcome.violations.iter().map(Violation::line).collect::<Vec<_>>().join("; ");
+            self.harness.journal.write("guardrail", &said, &self.name, run_id, "", Map::new());
+            let unmet: Vec<&str> = outcome.violations.iter().map(|v| v.check.as_str()).collect();
+            self.harness.audit.record(&self.name, "guardrail", place, rails.on_violation.as_str(), run_id, detail(vec![("unmet", json!(unmet))]));
+        }
+        outcome
+    }
+
+    /// The error for a refused text; `None` when it may go on.
+    fn refusal(&self, place: &str, outcome: &GuardOutcome) -> Option<Error> {
+        let first = outcome.violations.first()?;
+        if self.guardrails.as_ref().is_none_or(|g| g.on_violation == OnViolation::Warn) {
+            return None;
+        }
+        Some(Error::GuardrailTripped { message: format!("guardrail '{}' refused this {place}: {}", first.check, first.line()), rule: first.check.clone(), place: place.into() })
+    }
+
+    async fn guard_text(&self, text: &str, place: &str, run_id: &str, task: &str, result: Option<&RunResult>) -> Result<String> {
+        let outcome = self.guard_functions(place, text, run_id, task, result).await;
+        match self.refusal(place, &outcome) {
+            Some(e) => Err(e),
+            None => self.content().check(&outcome.text, place, &self.name),
+        }
+    }
+
+    /// Unfinished work handed back when a run is cut short. It is checked like
+    /// an answer; what is refused is left out.
+    async fn partial(&self, text: &str, run_id: &str, task: &str, result: &mut RunResult, rewordings: &mut IndexMap<String, String>) -> String {
+        if text.is_empty() {
+            return String::new();
+        }
+        match self.guard_text(text, "output", run_id, task, Some(result)).await {
+            Ok(t) => t,
+            Err(e) => {
+                let rule = if let Error::GuardrailTripped { rule, .. } = &e { rule.clone() } else { String::new() };
+                rewordings.insert(text.to_string(), withheld(&rule));
+                result.warnings.push(format!("the unfinished answer is withheld: {e}"));
+                String::new()
+            }
+        }
     }
 
     /// The provider for a fallback model, cached per agent.
