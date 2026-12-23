@@ -172,7 +172,9 @@ pub trait SqlDriver: Send + Sync + std::fmt::Debug {
         None
     }
 
-    async fn execute(&self, sql: &str, params: Vec<SqlValue>) -> Result<()>;
+    /// Run a statement. Returns how many rows it changed, which is how a
+    /// compare-and-set knows whether it won.
+    async fn execute(&self, sql: &str, params: Vec<SqlValue>) -> Result<u64>;
     async fn fetch(&self, sql: &str, params: Vec<SqlValue>) -> Result<Vec<SqlRow>>;
 
     /// Goes up by one every time the connection is closed, so whoever created
@@ -426,7 +428,7 @@ impl<D: SqlDriver + 'static> SqlMemory<D> {
         let docs = &self.docs_table;
         if let Some(clause) = d.upsert_clause() {
             let sql = d.q(&format!("INSERT INTO {docs} (doc_key, name, namespace, text, updated) VALUES (?, ?, ?, ?, ?) {clause}"));
-            return d.execute(&sql, vec![key.into(), name.into(), namespace.into(), text.into(), updated.into()]).await;
+            return d.execute(&sql, vec![key.into(), name.into(), namespace.into(), text.into(), updated.into()]).await.map(|_| ());
         }
         // Dialects differ on upsert; this is the portable two-step.
         d.execute(&d.q(&format!("UPDATE {docs} SET text = ?, updated = ? WHERE doc_key = ?")), vec![text.into(), updated.into(), (&key).into()]).await?;

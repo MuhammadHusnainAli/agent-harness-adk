@@ -6,6 +6,230 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+## [0.3.0] — 2026-12-23
+
+### Added
+
+**The Rust crate**
+- [`agent-harness-adk` on crates.io](https://crates.io/crates/agent-harness-adk),
+  imported as `agent_harness`: the Rust port of this library. Both packages are
+  released together under one version number. The crate does not have the
+  features listed below yet; its README says what is missing.
+
+**Hosted tools, batches and file uploads**
+- `hosted.web_search()`, `hosted.code_execution()` and `hosted.computer(backend)`
+  (`HostedTool`) for the provider's own search, code sandbox and computer use
+  on Claude, OpenAI and Gemini. A provider without the tool refuses the request.
+- `ProviderBlock`: what a provider ran itself, kept in the conversation and
+  sent back only to that provider. `Usage.hosted_calls` and
+  `Usage.hosted_cost_usd`.
+- OpenAI requests that carry a hosted tool go through the Responses API.
+- `agent.batch(tasks)` returns a `BatchJob` (`status`, `wait`, `cancel`,
+  `results`, `BatchJob.load`) backed by Claude Message Batches, the OpenAI Batch
+  API and Gemini batch mode. Guardrails and `model_egress` apply, and the cost
+  is charged when the results are read.
+- Attachments over 20 MB are uploaded to the provider's file store and sent by
+  reference (`MediaBlock.file_id`, `file_provider`).
+
+**`ask_user` that outlives the process**
+- A cowork agent with no `ask` handler, on a harness that keeps approvals, stops
+  at `ask_user`. The question is stored as an approval (`ApprovalCall.kind ==
+  "question"`, with `question`, `options`, `allow_other`, `default` and
+  `answer`; `Approval.questions`).
+- `agent.answer(id, text, by=, call=)` stores the answer and resumes the run
+  from the step it stopped in. `Approvals.answer(...)` only stores the answer.
+  `approve` refuses a question; `deny` leaves it unanswered.
+- Answers are checked against the options the agent offered, by text in any
+  case or by number (`match_option`). An in-process handler is asked again
+  once. The model may pass `allow_other=true` to accept a free answer.
+- `modes.cowork(ask_timeout=, ask_default=)`: an in-process handler is given up
+  on, and a stored question expires. Either way the agent goes on with the
+  default answer, or is told to assume. `Mode.asks` marks a mode whose questions
+  may be stored.
+- `agent-harness approvals answer ID --text … --by …`.
+
+**Cowork keeps its todo list across turns**
+- When a turn ends, the notebook (the todo list and the source ledger) is
+  stored in the session as `session.metadata["notebook"]`. The next turn of
+  the same conversation starts from it, in this process or after
+  `agent.resume(session_id)` in another. An item left open is still binding.
+  What the run read is not stored, because the messages already hold it, and
+  questions are counted per turn.
+- `Notebook.dump(evidence=)` and `Notebook.load()`. Approvals now use them too.
+
+**Limits shared across processes — `Harness(shared=…)`**
+- `SharedState`: small versioned JSON documents behind a compare-and-set
+  (`read`, `write(expect=)`, `delete`, `update`). `MemorySharedState`,
+  `SQLSharedState` (SQLite, PostgreSQL, MySQL) and `RedisSharedState` (a Lua
+  compare-and-set). `shared_state(url | session store | memory backend)`.
+- `Harness(shared=url | SharedState | True)`. `True` keeps the limits in the
+  sessions' database, on the same connections. Also `budget_period=` and
+  `shared_scope=`.
+- The rate limiter keeps its sliding window (requests and tokens per minute)
+  in the shared store: `RateGuard(state=)`, `SharedWindow`, `arecord`.
+- `harness.ledger` (`SharedBudget`): one `max_usd` / `max_tokens` total for
+  every process. A hold sized at the average call cost is placed before each
+  model call, so the ceiling is crossed by about one call however many
+  replicas there are. `spent()`, `reset()`, a budget per period, and holds
+  that lapse. `BudgetExceeded.shared`.
+- `harness.adopt(provider)` gives a provider a `SharedCircuitBreaker` for its
+  endpoint: failures count across processes, and the half-open probe is a
+  lease held by one process. `CircuitBreaker` gains async `aallow`,
+  `arecord` and `arelease`, which the provider now calls.
+- Verified with three processes over SQLite (in the test suite), and over real
+  Redis 7 and PostgreSQL 17: a $0.30 budget at $0.01 a call made exactly 30
+  calls, and a 4-per-window limit never let a fifth through.
+
+**Runs that outlive their worker — `agent.submit`, `JobQueue`, `Worker`**
+- `agent.submit(task, session_id=, delay=, max_attempts=, metadata=)` queues a
+  run instead of running it. `Harness(jobs=True | url | JobStore | JobQueue)`.
+  `Harness.local()` keeps the queue in `jobs.db`, and `Harness.on(url)` turns
+  it on.
+- `Worker(queue, {"name": agent} | make(job), concurrency=, heartbeat=, poll=)`
+  with `serve(max_jobs=)`, `run_one()` and `stop(release=)`. A worker claims a
+  run under a lease and renews it with heartbeats.
+- The run is written into the job record when each step starts and when the
+  model has chosen its tools. A run whose worker died is taken over from
+  there: finished steps are not repeated, and only the tools of the step in
+  flight run again.
+- Every write a worker makes carries its claim's token, so a slow worker whose
+  run was taken over is refused (`LeaseLost`) and stops.
+- `JobQueue`: `submit`, `get`, `list`, `cancel`, `wait`, `claim`, `heartbeat`,
+  `checkpoint`, `finish`, `fail` (retried later from the checkpoint, with a
+  doubling delay, up to `max_attempts`) and `release`.
+- Stores: `MemoryJobStore`, `SQLJobStore` (SQLite, PostgreSQL, MySQL; indexed
+  on status and due time) and `RedisJobStore` (hashes, sorted sets for what
+  is due and whose lease ran out, and a stream that wakes idle workers).
+  `job_store(url | session store | backend)`.
+- Approvals' compare-and-change loop is now `change_record`, shared by
+  approvals and jobs.
+- Verified by killing a worker process mid-tool and letting another finish
+  the run: over SQLite (in the test suite), and over real Redis 7 and
+  PostgreSQL 17. In each case steps 1–2 ran once, step 3's tool ran twice, and
+  the model was asked once per step.
+- `examples/25_workers.py`.
+
+**Schedules — cron, RRULE and one-time runs, fired into the job queue**
+- `harness.schedules.add(agent, task, cron= | rrule= | at=, timezone=, ...)`
+  and `agent.schedule(task, ...)`. Schedules are kept in the session database
+  (`SessionScheduleStore`). When due they are queued as jobs (`metadata["schedule"]`),
+  and the workers run them.
+- `runtime.recurrence`: `Cron` (five fields, names, steps, `@daily`, the
+  standard OR of day-of-month and day-of-week) and `RRule` (RFC 5545:
+  FREQ, INTERVAL, COUNT, UNTIL, BYMONTH, BYMONTHDAY, BYDAY with ordinals,
+  BYHOUR, BYMINUTE, BYSECOND, BYSETPOS, WKST, DTSTART with TZID). Both are
+  worked out on the wall clock of an IANA time zone with `zoneinfo`; no new
+  dependency.
+- `missed="skip" | "run_once" | "run_all"` with `grace=`;
+  `overlap="skip" | "allow" | "replace"`; `budget=` per run (merged, stricter
+  wins, with the agent's) and `max_total_usd=` for the schedule's life;
+  `max_runs=` and `end=`. `pause`, `resume`, `run_now`, `upcoming`, `history`.
+- `Worker(tick=)`: workers fire due schedules as they wait for work. Firing is
+  a compare-and-set write, so five processes ticking together queue one job
+  (tested).
+- `Job.budget` and `JobQueue.submit(budget=)`: a queued run may carry its own
+  ceilings.
+
+**Depth: `auto`, spend per depth, and cited figures**
+- `depth="auto"` (for `chat`, `research`, `cowork` and `voice`, given as a
+  string or as `modes.research("auto", ...)`) chooses the depth per run. Rules
+  decide first (`choose_depth`); when they cannot, one five-token call to the
+  cheapest model decides, charged to the run. The run uses that depth's
+  steps, tier, spend ceilings and instructions, except where the agent set
+  them itself. `RunResult.depth` and `RunResult.depth_reason` record the
+  choice; it is kept across approval pauses and job resumes. `Mode.auto_ask`
+  can turn the model call off.
+- A named depth carries spend ceilings (`modes.SPEND`: $0.05–$15 and
+  1–90 minutes per run, by mode and depth). They are filled into the agent's
+  budget where it left them unset. Each mode factory takes `max_usd=` and
+  `max_seconds=`.
+- Research sends back a report with a figure or a date that has no citation,
+  quoting the sentence (`Mode.cite_figures`, `modes.uncited_figures`).
+- `ContextAssembler.build(mode=)` for instructions per run.
+
+**Research follow-ups keep the ledger**
+- Research mode now keeps its conversation, so the next `run()` is a
+  follow-up about the same report. Sources keep their numbers, new ones are
+  numbered on from them, and the answer cites and lists from the same ledger.
+  The agent is told to answer from what is recorded and read only what is new.
+- What earlier turns read is read back into the source check, so a source seen
+  then can be recorded in a follow-up.
+- `modes.research(follow_ups=False)` gives the previous behaviour: every run is
+  a report of its own. `agent.new_session()` starts a new report.
+
+**Cowork confirms its plan first — `modes.cowork(confirm_plan=True)`**
+- The first todo list of each run is put to the person through the `ask`
+  handler, or as a stored question when there is none (`agent.answer(id,
+  "yes")`). Until they say yes, only the mode's own tools run
+  (`Mode.holds`). Anything other than yes is read to the agent as what to
+  change, and the revised list is asked about again. No answer is not a yes
+  unless `ask_default` says so.
+- A `confirm_plan` agent with nobody to ask (no `ask`, no approvals) is a
+  `ConfigurationError`. `Notebook.plan_confirmed`.
+
+**Durable approvals everywhere**
+- A request made inside a sub-agent stops the whole tree. Each level's record
+  holds the record of the level below (`ApprovalCall.kind == "agent"`,
+  `child`). `resume_approval` on the top agent carries every level on from its
+  own record; nothing that finished runs again, and no level is asked again.
+  Run-time specialists keep their `spec` and are built again in a new process.
+- `Approval.leaves()` and per-call `path` in `summary()`. `describe()` names
+  the chain of agents. `Approval.origin` records what the pause belongs to.
+- Handoff chains pause where the conversation is. The approval is resumable
+  from the entry agent, which routes to the agent holding the conversation,
+  inside the handoff loop.
+- Workflows: tool and agent steps pause the run (`status == "paused"`,
+  `result.approval`). `Workflow.resume_approval(id)` replays the run from its
+  inputs; finished leaf steps (`agent`, `tool`, `set`, `wait`) return their
+  recorded results, and steps have a structural address, so passes of
+  `foreach` and loops are told apart.
+- Orchestrator: a task whose worker stops is `waiting`. The job runs what it
+  can, then stops with one approval for every waiting task.
+  `Orchestrator.resume_approval(id)` carries each on. `Task.spec` keeps the
+  worker's spec; `resume()` refuses a job that is waiting.
+- Governance `require_approval` on a tool pauses the run when the oversight
+  desk has nobody to ask. Calls carry `needs` (quorum), `votes`,
+  `self_approval` and `rules`; `approve` counts distinct people, and one no
+  declines. `HookContext.pause()`, and `pre_tool` receives `pausable` and
+  `approved_by`.
+- `Agent.call_tool(pausable=, approval=, call_id=)`.
+- `agent-harness approvals show` lists each decision with its path and quorum.
+
+### Changed
+- An agent with a named depth now has that depth's spend and time ceilings
+  unless its budget sets them. A long `deep` run, or a `fast` one on an
+  expensive model, may now stop at its budget where it did not before.
+- Research reports with uncited figures or dates are sent back.
+- Research mode is conversational by default. A research agent run twice now
+  treats the second run as a follow-up about the same report. Pass
+  `modes.research(follow_ups=False)`, or call `new_session()` between reports,
+  to keep them apart.
+
+### Fixed
+- `FileSessionStore`: two processes that loaded the same version of a session
+  could both save over it. The version check and the write now happen under a
+  lock file every process respects (`runtime.session.exclusive`, which the file
+  approval store now shares). A test races eight processes and exactly one save
+  goes in.
+- SQLite: several processes opening a new database file at once could fail
+  with "database is locked" while switching to WAL. The switch is now retried
+  for up to the connection's timeout.
+- SQL stores: a write that went in, and was written over by another process a
+  moment later, was taken for one that had lost the race. A shared budget then
+  charged one call twice, and sessions and jobs reported a conflict that had
+  not happened. The row count now decides. (Rust: SQL sessions.)
+- The browser gets 60 seconds to start, not 20. A cold start on a busy machine
+  could take longer.
+- Rust: a workspace file, or a memory in the file store, could be read back
+  empty or missing right after it was written. The write now finishes first.
+- Rust: an environment variable with a space or a quote reached a Daytona
+  sandbox cut short, and part of its value could be run as a command.
+
+### Security
+- `certifi` in the lockfile is now 2026.11.20 (PYSEC-2026-4320).
+- Rust: `serde_json`, `url` and `ed25519-dalek` are at versions with no known
+  vulnerabilities, and the pipeline audits the crate from now on.
+
 ## [0.2.0] — 2026-10-05
 
 ### Added
@@ -916,7 +1140,8 @@ The first release. Published as `agent-harness-adk`, imported as `agent_harness`
 - Typed (`py.typed`), three runtime dependencies, ~100 ms import.
 - 150 tests, green on Python 3.10 through 3.14.
 
-[Unreleased]: https://github.com/MuhammadHusnainAli/agent-harness-adk/compare/v0.2.0...HEAD
+[Unreleased]: https://github.com/MuhammadHusnainAli/agent-harness-adk/compare/v0.3.0...HEAD
+[0.3.0]: https://github.com/MuhammadHusnainAli/agent-harness-adk/compare/v0.2.0...v0.3.0
 [0.2.0]: https://github.com/MuhammadHusnainAli/agent-harness-adk/compare/v0.1.4...v0.2.0
 [0.1.4]: https://github.com/MuhammadHusnainAli/agent-harness-adk/compare/v0.1.3...v0.1.4
 [0.1.3]: https://github.com/MuhammadHusnainAli/agent-harness-adk/compare/v0.1.2...v0.1.3

@@ -5,7 +5,7 @@ from __future__ import annotations
 import asyncio
 import time
 from collections import defaultdict, deque
-from typing import Literal
+from typing import Any, Literal
 
 from pydantic import BaseModel
 
@@ -205,11 +205,21 @@ class RateGuard:
 
     Being rate-limited by a provider costs a round trip and a retry; pacing
     ourselves costs nothing, so `acquire()` sleeps until there is room.
+
+    Given a `state` (a `SharedState`), the window is kept there instead, and
+    the limit holds across every process that shares it. `max_concurrent` is
+    still per process.
     """
 
-    def __init__(self, limit: RateLimit | None = None, *, window: float = 60.0) -> None:
+    def __init__(self, limit: RateLimit | None = None, *, window: float = 60.0,
+                 state: Any = None, key: str = "rate") -> None:
         self.limit = limit or RateLimit()
         self.window = window
+        self.shared: Any = None
+        if state is not None:
+            from .shared import SharedWindow
+
+            self.shared = SharedWindow(state, self.limit, key=key, window=window)
         self._requests: deque[float] = deque()
         self._tokens: deque[tuple[float, int]] = deque()
         self._lock = asyncio.Lock()
@@ -249,6 +259,14 @@ class RateGuard:
         if not self.active:
             return 0.0
         waited = 0.0
+        while self.shared is not None:
+            delay = await self.shared.take(estimated_tokens)
+            if delay <= 0:
+                return waited
+            self.waits += 1
+            await asyncio.sleep(min(delay, self.window))
+            waited = round(waited + delay, 3)
+            self.total_wait_s = round(self.total_wait_s + delay, 3)
         while True:
             async with self._lock:
                 now = time.monotonic()
@@ -268,6 +286,13 @@ class RateGuard:
         if self.limit.tokens_per_minute is not None and usage.total_tokens:
             self._tokens.append((time.monotonic(), usage.total_tokens))
 
+    async def arecord(self, usage: Usage) -> None:
+        """`record`, into the shared window when there is one."""
+        if self.shared is not None:
+            await self.shared.record(usage.total_tokens)
+        else:
+            self.record(usage)
+
     async def __aenter__(self) -> RateGuard:
         if self._sem:
             await self._sem.acquire()
@@ -284,4 +309,5 @@ class RateGuard:
             "tokens_in_window": sum(t for _, t in self._tokens),
             "waits": self.waits,
             "total_wait_s": self.total_wait_s,
+            **({"shared": True} if self.shared is not None else {}),
         }

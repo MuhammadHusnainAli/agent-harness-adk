@@ -1,6 +1,6 @@
 [package]
 name = "agent-harness-adk"
-version = "0.1.0"
+version = "0.3.0"
 edition = "2024"
 rust-version = "1.88"
 description = "A fast, lightweight harness for building production AI agents: agents, tools, skills, prompts, providers and the runtime rails underneath them."
@@ -11,10 +11,10 @@ repository = "https://github.com/MuhammadHusnainAli/agent-harness-adk"
 homepage = "https://github.com/MuhammadHusnainAli/agent-harness-adk"
 keywords = ["agents", "llm", "ai", "anthropic", "openai"]
 categories = ["api-bindings", "asynchronous", "development-tools"]
-include = ["src/**/*.rs", "examples/**/*.rs", "tests/**/*.rs", "Cargo.toml", "README.md", "LICENSE", "track.md"]
+include = ["src/**/*.rs", "examples/**/*.rs", "tests/**/*.rs", "Cargo.toml", "README.md", "LICENSE"]
 
 [lib]
-# Published as agent-harness-adk, imported as agent_harness â€” same as the Python package.
+# Published as agent-harness-adk, imported as agent_harness - same as the Python package.
 name = "agent_harness"
 path = "src/lib.rs"
 
@@ -33,7 +33,7 @@ bytes = "1.12.1"
 # The `agent-harness` command line (the `cli` feature).
 clap = { version = "4.6.7", features = ["derive"], optional = true }
 # Ed25519 audit signatures (governance). Pure Rust (RustCrypto).
-ed25519-dalek = "2.2.0"
+ed25519-dalek = "3.0.0"
 # zlib for DynamoDB session bodies (pure Rust: miniz_oxide).
 flate2 = "1.1.5"
 futures = "0.3.34"
@@ -61,7 +61,7 @@ reqwest = { version = "0.13.5", default-features = false, features = ["json", "s
 rustls = { version = "0.23.46", default-features = false, features = ["ring", "std", "tls12"] }
 schemars = "1.2.3"
 serde = { version = "1.0.229", features = ["derive"] }
-serde_json = { version = "1.0.154", features = ["float_roundtrip", "preserve_order"] }
+serde_json = { version = "1.0.157", features = ["float_roundtrip", "preserve_order"] }
 serde_yaml = "0.9.34"
 sqlx = { version = "0.9.0", default-features = false, features = ["runtime-tokio", "tls-rustls-ring-webpki"], optional = true }
 sha1 = "0.11.0"

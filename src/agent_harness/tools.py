@@ -388,7 +388,10 @@ class ToolRegistry:
         return ToolRegistry(picked)
 
     def schemas(self) -> list[ToolSchema]:
-        return [t.to_schema() for t in self._tools.values()]
+        """What the model is offered. A tool tagged "hosted" carries out a
+        provider's own tool (native computer use) and is offered as that, not
+        as a function."""
+        return [t.to_schema() for t in self._tools.values() if "hosted" not in t.tags]
 
     def merge(self, other: ToolRegistry | Iterable[Tool]) -> ToolRegistry:
         self.extend(list(other))

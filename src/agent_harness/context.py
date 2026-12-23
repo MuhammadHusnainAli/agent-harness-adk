@@ -104,8 +104,9 @@ class ContextAssembler:
         self.include_memory = include_memory
 
     async def build(self, *, query: str = "", tool_names: Iterable[str] = (),
-                    output_contract: str = "") -> str:
-        """Assemble the system prompt for one call."""
+                    output_contract: str = "", mode: str | None = None) -> str:
+        """Assemble the system prompt for one call. `mode` stands in for the
+        agent's own way of working for this call — a depth chosen per run."""
         memory_blocks: list[str] = []
         if self.include_memory and self.memory is not None:
             memory_blocks = await self.memory.prompt_blocks(query)
@@ -120,7 +121,8 @@ class ContextAssembler:
 
         return sections(
             self.identity,
-            ("How you work", self.mode) if self.mode else None,
+            ("How you work", self.mode if mode is None else mode)
+            if (self.mode if mode is None else mode) else None,
             self.instructions,
             skills_index,
             tool_note,

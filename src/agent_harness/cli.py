@@ -323,10 +323,14 @@ async def _search(args: argparse.Namespace) -> int:
 
 def _waiting(approval: Any) -> str:
     """What to do about a run that stopped to ask."""
-    calls = "\n".join(f"  {c.describe()}" + (f"  — {c.reason}" if c.reason else "")
-                      for c in approval.calls)
-    return (f"waiting for approval {approval.id}:\n{calls}\n"
-            f"  agent-harness approvals approve {approval.id} --by NAME\n"
+    calls = "\n".join(
+        f"  {' → '.join(path)}: {c.describe()}" + (f"  — {c.reason}" if c.reason else "")
+        for path, c in approval.leaves())
+    decide = (f"  agent-harness approvals answer {approval.id} --text ANSWER --by NAME\n"
+              if approval.questions else "")
+    if any(c.kind == "tool" for _, c in approval.leaves()):
+        decide += f"  agent-harness approvals approve {approval.id} --by NAME\n"
+    return (f"waiting for approval {approval.id}:\n{calls}\n{decide}"
             f"  agent-harness approvals resume {approval.id}   (with the same options "
             "as this run)")
 
@@ -361,9 +365,13 @@ async def _approvals(args: argparse.Namespace) -> int:
             print(f"{record.id}  {'expired' if record.expired else record.status}\n"
                   f"agent    {record.agent}\ntask     {record.task[:300]}\n"
                   f"session  {record.session_id or '(not kept)'}  step {record.step}")
-            for call in record.calls:
+            for path, call in record.leaves():
                 who = f"  by {call.by}" + (f": {call.note}" if call.note else "")
-                print(f"  [{call.status}] {call.describe()}"
+                where = f"{' → '.join(path)}: " if len(path) > 1 else ""
+                needs = (f"  ({len(call.approved_by)} of {call.needs} approvals)"
+                         if call.needs > 1 else "")
+                print(f"  [{call.status}] {where}{call.describe()}{needs}"
+                      + (f"  → {call.answer}" if call.answer else "")
                       + (who if call.by else "")
                       + (f"\n      why: {call.reason}" if call.reason else ""))
             if record.outcome:
@@ -374,6 +382,15 @@ async def _approvals(args: argparse.Namespace) -> int:
                 raise SystemExit(f"approvals {args.action} needs --by: who is deciding")
             decide = desk.approve if args.action == "approve" else desk.deny
             record = await decide(args.id, by=args.by, note=args.note, call=args.call)
+            print(f"{record.id} is {record.status}"
+                  + (f"; still waiting on {len(record.waiting)}" if record.waiting else
+                     f" — resume it with: agent-harness approvals resume {record.id}"))
+            return 0
+        if args.action == "answer":
+            if not args.by or not args.text:
+                raise SystemExit("approvals answer needs --text and --by: what the "
+                                 "answer is, and who is giving it")
+            record = await desk.answer(args.id, args.text, by=args.by, call=args.call)
             print(f"{record.id} is {record.status}"
                   + (f"; still waiting on {len(record.waiting)}" if record.waiting else
                      f" — resume it with: agent-harness approvals resume {record.id}"))
@@ -1248,12 +1265,16 @@ def build_parser() -> argparse.ArgumentParser:
                            help="machine-readable output")
 
     approvals = sub.add_parser(
-        "approvals", help="runs waiting for a person: list, show, approve, deny, resume")
+        "approvals",
+        help="runs waiting for a person: list, show, approve, deny, answer, resume")
     approvals.add_argument("action", nargs="?", default="list",
-                           choices=["list", "show", "approve", "deny", "resume", "release"])
+                           choices=["list", "show", "approve", "deny", "answer", "resume",
+                                    "release"])
     approvals.add_argument("id", nargs="?", default=None, help="the approval's id")
     approvals.add_argument("--by", default=None, help="who is approving or denying")
     approvals.add_argument("--note", default="", help="why — the agent is told")
+    approvals.add_argument("--text", default=None,
+                           help="the answer to a question the agent asked")
     approvals.add_argument("--call", default=None,
                            help="decide one call of a request that has several")
     approvals.add_argument("--status", default=None,

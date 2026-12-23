@@ -12,13 +12,15 @@ a way of working laid over that loop:
 - **research** — a report someone can check. The agent plans the questions,
   records every source it relies on in a ledger, and cites by number. A citation
   to something it never recorded, or a source it never actually read, is refused.
+  A follow-up question keeps the same ledger and the same numbers.
 - **cowork** — a task handed over and carried through. The agent keeps a todo
   list, works in a workspace, may ask you a question, spins up helpers for the
   parts that can run side by side, and hands back the files it produced.
 
 `depth` is the second dial — `fast`, `balanced` or `deep`. It sets how many
 steps the agent may take, how many sources a report needs, how many helpers it
-may start, and — when you name one — which model tier does the work.
+may start, and — when you name one — which model tier does the work and what a
+run may spend (`SPEND`). `auto` chooses one per run, from the task.
 
 A mode only fills in what you left unset: `Agent(mode="cowork", max_steps=10)`
 takes ten steps. To tune a mode itself, build it:
@@ -31,10 +33,11 @@ takes ten steps. To tune a mode itself, build it:
 
 from __future__ import annotations
 
+import asyncio
 import inspect
 import re
 from collections.abc import Callable, Iterable
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from typing import Any
 
 from .errors import ConfigurationError, ToolError
@@ -53,9 +56,23 @@ __all__ = [
     "resolve_mode",
     "register_mode",
     "citations",
+    "AskPending",
+    "choose_depth",
+    "uncited_figures",
+    "SPEND",
+    "depth_budget",
 ]
 
 DEPTHS: tuple[str, ...] = ("fast", "balanced", "deep")
+
+#: What each depth may spend by default, per run: (USD, seconds). Applied only
+#: when a depth is named, and only to ceilings the agent's budget left unset.
+SPEND: dict[str, dict[str, tuple[float, float]]] = {
+    "chat": {"fast": (0.05, 60), "balanced": (0.25, 180), "deep": (1.0, 600)},
+    "research": {"fast": (0.25, 300), "balanced": (1.5, 900), "deep": (6.0, 2700)},
+    "cowork": {"fast": (0.5, 600), "balanced": (3.0, 1800), "deep": (15.0, 5400)},
+    "voice": {"fast": (0.05, 30), "balanced": (0.15, 60), "deep": (0.5, 120)},
+}
 
 _DEPTH_ALIASES = {
     "quick": "fast", "light": "fast",
@@ -80,6 +97,24 @@ _MAX_FILE_CHARS = 400_000
 _MAX_FILES = 200
 
 Asker = Callable[[str, list[str]], Any]
+
+#: How many times an in-process asker is asked again when its answer is not one
+#: of the options.
+_ASK_ATTEMPTS = 2
+
+
+@dataclass(frozen=True)
+class AskPending:
+    """What `ask_user` returns when nobody in this process can answer: the run
+    stops at this step, and the question is stored as an approval."""
+
+    question: str
+    options: tuple[str, ...] = ()
+    allow_other: bool = False
+    default: str = ""
+
+    def __str__(self) -> str:
+        return "Waiting for an answer."
 
 
 # ---------------------------------------------------------------------------
@@ -119,6 +154,110 @@ def _normalise(ref: str) -> str:
     return text
 
 
+_FIGURE = re.compile(
+    r"(?<![\w.\[/])(?<!\w-)[$\u20ac\u00a3]?\d[\d,]*(?:\.\d+)?\s*"
+    r"(?:%|percent\b|[kmb]n?\b|million\b|billion\b|thousand\b)?", re.IGNORECASE)
+_LIST_MARK = re.compile(r"^\s*(?:\d+[.)]|[-*+])\s+", re.MULTILINE)
+_SENTENCE = re.compile(r"(?<=[.!?])\s+|\n+")
+
+
+def uncited_figures(text: str) -> list[str]:
+    """The sentences that state a number or a date and cite nothing.
+
+    A citation anywhere in the sentence covers it. Code, headings, the source
+    list, list numbering and names with a digit in them ("Q3", "GPT-4") are
+    not figures.
+    """
+    body = _FENCED.sub(" ", text or "")
+    head = _HAS_SOURCE_LIST.search(body)
+    if head:
+        body = body[:head.start()]
+    body = _LIST_MARK.sub("", body)
+    out: list[str] = []
+    for sentence in _SENTENCE.split(body):
+        sentence = sentence.strip()
+        if not sentence or sentence.startswith("#") or citations(sentence):
+            continue
+        if _FIGURE.search(_CITE.sub(" ", sentence)):
+            out.append(sentence if len(sentence) <= 90 else sentence[:87] + "...")
+    return out
+
+
+_DEEP_WORDS = ("comprehensive", "in depth", "in-depth", "thorough", "exhaustive",
+               "detailed", "deep dive", "everything", "systematic", "literature",
+               "due diligence", "full report", "end to end", "end-to-end")
+_DEEP_HINTS = ("compare", "comparison", "analyse", "analyze", "analysis", "evaluate",
+               "investigate", "research", "report", "assess", "strategy", "trade-off",
+               "tradeoff", "pros and cons", "across", "survey", "market", "plan",
+               "review", "audit", "migrate", "refactor", "build")
+_FAST_WORDS = ("quick", "quickly", "briefly", "in short", "one line", "one word",
+               "tl;dr", "tldr", "yes or no", "just tell me", "short answer")
+_FAST_STARTS = ("what is", "what's", "who is", "who's", "when is", "when did",
+                "where is", "define", "how many", "how much", "is it", "is there",
+                "does", "do you", "can you tell me", "convert", "spell", "translate")
+
+
+def choose_depth(task: str) -> tuple[str | None, str]:
+    """A depth for `task` by rule — or None when the rules cannot tell, with
+    the reason either way. Cheap and deterministic; the model is asked only
+    when this says None."""
+    text = " ".join(str(task or "").split()).casefold()
+    words = len(text.split())
+    deep = [w for w in _DEEP_WORDS if w in text]
+    if deep:
+        return "deep", f"asked for {deep[0]!r} work"
+    fast = [w for w in _FAST_WORDS if w in text]
+    if fast:
+        return "fast", f"asked for {fast[0]!r}"
+    hints = [w for w in _DEEP_HINTS if re.search(rf"\b{re.escape(w)}", text)]
+    if words > 150:
+        return "deep", f"a long brief ({words} words)"
+    if len(hints) >= 2 and words > 25:
+        return "deep", f"a {', '.join(hints[:2])} task"
+    if words <= 12 and not hints and (text.startswith(_FAST_STARTS)
+                                      or text.endswith("?")):
+        return "fast", f"a short question ({words} words)"
+    if words <= 6 and not hints:
+        return "fast", f"a short request ({words} words)"
+    return None, "the rules could not tell"
+
+
+def depth_budget(budget: Any, mode: Mode | None) -> Any:
+    """`budget` with the mode's spend ceilings filled in where it left them
+    unset — so `fast` is cheap as well as quick. Ceilings you set win."""
+    if mode is None or (mode.max_usd is None and mode.max_seconds is None):
+        return budget
+    from .runtime.budget import Budget
+
+    base = budget or Budget()
+    fill = {k: v for k, v in (("max_usd", mode.max_usd),
+                              ("max_seconds", mode.max_seconds))
+            if v is not None and getattr(base, k) is None}
+    return base.model_copy(update=fill) if fill else budget
+
+
+def _auto(factory: Callable[..., Mode], options: dict[str, Any]) -> Mode:
+    """A mode whose depth is chosen per run. Built at `balanced` until then,
+    with no tier and no spend ceilings of its own — those come with the depth."""
+    base = factory(None, **options)
+    return replace(base, depth="auto", tier=None, auto=True, factory=factory,
+                   options=dict(options), max_usd=options.get("max_usd"),
+                   max_seconds=options.get("max_seconds"))
+
+
+def _wants_auto(depth: str | None) -> bool:
+    return depth is not None and str(depth).strip().lower() == "auto"
+
+
+def _spend(name: str, level: str, tier: str | None, max_usd: float | None,
+           max_seconds: float | None) -> tuple[float | None, float | None]:
+    """The spend ceilings a mode carries: what was asked for, or — when a depth
+    was named — that depth's defaults."""
+    usd, seconds = SPEND[name][level] if tier is not None else (None, None)
+    return (max_usd if max_usd is not None else usd,
+            max_seconds if max_seconds is not None else seconds)
+
+
 # ---------------------------------------------------------------------------
 # the notebook
 # ---------------------------------------------------------------------------
@@ -141,6 +280,8 @@ class Notebook:
         #: Keep what tools returned, so a recorded source can be checked against it.
         self.tracking = tracking
         self.questions = 0
+        #: The person said yes to the plan (`confirm_plan`). For this run only.
+        self.plan_confirmed = False
         #: Bumped on every change, so the loop knows when to report progress.
         self.revision = 0
 
@@ -225,6 +366,32 @@ class Notebook:
                 for s in self.sources))
         return out
 
+    # ---- kept between runs -------------------------------------------------
+    def dump(self, *, evidence: bool = True) -> dict[str, Any]:
+        """The notebook as plain data, to be stored. Without `evidence` it is
+        the todo list and the ledger only — what a conversation carries to its
+        next turn, where what was read is in the messages, not worth a copy."""
+        held: dict[str, Any] = {
+            "todos": [t.model_dump(mode="json") for t in self.todos],
+            "sources": [s.model_dump(mode="json") for s in self.sources],
+            "ledger": self.ledger, "tracking": self.tracking,
+            "questions": self.questions, "plan_confirmed": self.plan_confirmed}
+        if evidence:
+            held["evidence"] = list(self._evidence)
+        return held
+
+    @classmethod
+    def load(cls, held: dict[str, Any]) -> Notebook:
+        """A notebook back from `dump`."""
+        notebook = cls(sources=[Source(**s) for s in held.get("sources") or []],
+                       evidence=list(held.get("evidence") or []),
+                       ledger=bool(held.get("ledger")),
+                       tracking=bool(held.get("tracking")))
+        notebook.todos = [Todo(**t) for t in held.get("todos") or []]
+        notebook.questions = int(held.get("questions") or 0)
+        notebook.plan_confirmed = bool(held.get("plan_confirmed"))
+        return notebook
+
     def progress(self) -> dict[str, Any]:
         return {"todos": [t.model_dump() for t in self.todos],
                 "sources": len(self.sources), "summary": self.todo_summary()}
@@ -260,6 +427,30 @@ class Mode:
     #: Answers `ask_user`. Without one the agent has no way to ask, and is told so.
     ask: Asker | None = field(default=None, compare=False)
     max_questions: int = 5
+    #: Works for a person who may be asked things. With no `ask`, a harness that
+    #: keeps approvals stores the question and the run waits for the answer.
+    asks: bool = False
+    #: Seconds to wait for an answer. In process, the asker is given up on; a
+    #: stored question expires. Either way the agent gets `ask_default`.
+    ask_timeout: float | None = None
+    #: The answer when none came in time. "" tells the agent to assume.
+    ask_default: str = ""
+    #: The first todo list of a run is put to the person, and nothing but the
+    #: plan may be done until they say yes.
+    confirm_plan: bool = False
+    #: Default spend ceilings for a run at this depth. Filled into the agent's
+    #: budget where it left them unset.
+    max_usd: float | None = None
+    max_seconds: float | None = None
+    #: Every figure or date in the answer must carry a citation.
+    cite_figures: bool = False
+    #: `depth="auto"`: the depth is chosen per run, from the task. `factory`
+    #: and `options` are how to build the mode at the depth chosen.
+    auto: bool = False
+    #: With `auto`, may a cheap model call settle a task the rules cannot?
+    auto_ask: bool = True
+    factory: Callable[..., Mode] | None = field(default=None, compare=False, repr=False)
+    options: dict[str, Any] = field(default_factory=dict, compare=False, repr=False)
     documents: bool = False
     python: bool = False
     #: Files written in the workspace during a run come back as artefacts.
@@ -277,7 +468,7 @@ class Mode:
     wrap_up: str = "This is your last step. Answer now with what you have."
 
     def __post_init__(self) -> None:
-        if self.depth not in DEPTHS:
+        if self.depth not in DEPTHS and not (self.auto and self.depth == "auto"):
             raise ConfigurationError(
                 f"depth must be one of {', '.join(DEPTHS)} — got {self.depth!r}")
         if self.max_steps < 1:
@@ -285,12 +476,21 @@ class Mode:
         if not 0 <= self.helpers <= 100:
             raise ConfigurationError(
                 f"{self.name}: helpers must be between 0 and 100 — got {self.helpers}")
+        if self.ask_timeout is not None and self.ask_timeout <= 0:
+            raise ConfigurationError(f"{self.name}: ask_timeout must be positive")
         if self.min_sources < 0 or self.retries < 0:
             raise ConfigurationError(
                 f"{self.name}: min_sources and retries cannot be negative")
 
     def __str__(self) -> str:
         return self.name
+
+    def at(self, depth: str) -> Mode:
+        """This mode, built at `depth` — what an `auto` mode runs as once the
+        depth for a task is chosen."""
+        if self.factory is None:
+            return self
+        return self.factory(depth, **self.options)
 
     @property
     def keeps_notebook(self) -> bool:
@@ -312,13 +512,15 @@ class Mode:
         return "\n\n".join(p for p in (self.opening, body, self.closing) if p)
 
     # ---- the tools a mode adds ---------------------------------------------
-    def tools(self, workspace: Any = None) -> list[Tool]:
+    def tools(self, workspace: Any = None, *, durable: bool = False) -> list[Tool]:
+        """The tools this mode adds. `durable`: the harness keeps approvals, so
+        a question with nobody here to answer can be stored and answered later."""
         built: list[Tool] = []
         if self.todos:
-            built.append(_todo_tool())
+            built.append(_todo_tool(self))
         if self.sources:
             built.append(_source_tool(self))
-        if self.ask is not None:
+        if self.ask is not None or (durable and self.asks):
             built.append(_ask_tool(self))
         if workspace is not None and self.documents:
             from .toolkits.documents import make_document_tool
@@ -331,6 +533,15 @@ class Mode:
         return built
 
     # ---- has it finished? ----------------------------------------------------
+    def holds(self, tool: Tool, notebook: Notebook | None) -> str:
+        """Why `tool` may not run yet — "" when it may. With `confirm_plan`,
+        only the mode's own tools run before the person has said yes."""
+        if (not self.confirm_plan or notebook is None or notebook.plan_confirmed
+                or "mode" in tool.tags):
+            return ""
+        return ("Not yet: the person has not approved your plan. Write it with "
+                "`todo_write` — it is shown to them — and act once they say yes.")
+
     def unmet(self, output: str, notebook: Notebook | None) -> list[str]:
         """What this mode still requires of an answer. Empty means done."""
         if notebook is None:
@@ -362,6 +573,15 @@ class Mode:
                 problems.append(
                     "the report cites none of the sources you recorded — put [n] "
                     "straight after each claim that source supports")
+        if self.cite_figures:
+            bare = uncited_figures(output)
+            if bare:
+                quoted = "; ".join(f"\u201c{b}\u201d" for b in bare[:3])
+                more = f" (and {len(bare) - 3} more)" if len(bare) > 3 else ""
+                problems.append(
+                    f"these give a figure or a date with no citation: {quoted}{more} "
+                    "— put [n] after each, from a source you recorded, or take the "
+                    "figure out if no source supports it")
         return problems
 
     @staticmethod
@@ -407,8 +627,34 @@ def _notebook(ctx: ToolContext | None, tool: str) -> Notebook:
     return notebook
 
 
-def _todo_tool() -> Tool:
-    def todo_write(todos: list[dict[str, Any]], ctx: ToolContext | None = None) -> str:
+_YES = {"yes", "y", "ok", "okay", "approve", "approved", "go", "go ahead", "sure",
+        "lgtm", "looks good", "confirm", "confirmed", "proceed"}
+
+
+def plan_answer(answer: str, notebook: Notebook) -> str:
+    """What the agent is told once the person has answered about its plan —
+    and, for a yes, the plan is confirmed."""
+    said = " ".join(str(answer or "").split()).strip().rstrip(".!").casefold()
+    if said in _YES:
+        notebook.plan_confirmed = True
+        notebook.revision += 1
+        return "The person approved this plan. Go ahead with it."
+    if not said:
+        return ("No answer came about the plan, so it is not approved. Do not act "
+                "on it: hand over saying the plan is waiting for a yes.")
+    return (f"The person did not approve the plan as it stands. They said: "
+            f"{answer.strip()}\nRevise the list with `todo_write` — it will be "
+            "shown to them again — and do nothing else until they approve it.")
+
+
+def _plan_question(notebook: Notebook) -> str:
+    listing = "\n".join(t.line() for t in notebook.todos)
+    return f"Here is my plan. Shall I go ahead?\n{listing}"
+
+
+def _todo_tool(mode: Mode | None = None) -> Tool:
+    async def todo_write(todos: list[dict[str, Any]],
+                         ctx: ToolContext | None = None) -> Any:
         notebook = _notebook(ctx, "todo_write")
         if len(todos) > _MAX_TODOS:
             raise ToolError(f"a todo list holds at most {_MAX_TODOS} items — group "
@@ -437,9 +683,23 @@ def _todo_tool() -> Tool:
             items.append(Todo(content=content, status=status, note=note))
         notebook.write_todos(items)
         listing = "\n".join(t.line() for t in notebook.todos)
-        return f"{notebook.todo_summary()}\n{listing}".strip()
+        written = f"{notebook.todo_summary()}\n{listing}".strip()
+        if mode is None or not mode.confirm_plan or notebook.plan_confirmed:
+            return written
+        # The plan is put to the person before anything else is done.
+        question = _plan_question(notebook)
+        if mode.ask is None:
+            if ctx is not None and ctx.state.get("pausable"):
+                return AskPending(question, ("Yes", "No"), True, mode.ask_default)
+            return (f"{written}\n\nThere is nobody to approve this plan right now, "
+                    "so it may not be acted on. Hand over saying it is waiting "
+                    "for a yes.")
+        answer = await _put(mode, question, ["Yes", "No"])
+        if answer is None:
+            answer = mode.ask_default
+        return f"{written}\n\n{plan_answer(answer or '', notebook)}"
 
-    return Tool(
+    tool = Tool(
         todo_write,
         name="todo_write",
         description=(
@@ -476,6 +736,9 @@ def _todo_tool() -> Tool:
         },
         tags=["builtin", "mode", LEAD],
     )
+    # A stored question about the plan, answered after a pause, is read here.
+    tool.answered = plan_answer  # type: ignore[attr-defined]
+    return tool
 
 
 def _source_tool(mode: Mode) -> Tool:
@@ -528,24 +791,71 @@ def _source_tool(mode: Mode) -> Tool:
     )
 
 
+def _no_answer(mode: Mode) -> str:
+    if mode.ask_default:
+        return (f"No answer came in time. Go ahead with the default: "
+                f"{mode.ask_default}")
+    return "(no answer) — make the reasonable assumption and say what you assumed."
+
+
+async def _put(mode: Mode, question: str, options: list[str]) -> str | None:
+    """Ask the in-process asker once. None if it did not answer in time."""
+    assert mode.ask is not None
+    if mode.ask_timeout is None:
+        answer = mode.ask(question, options)
+        if inspect.isawaitable(answer):
+            answer = await answer
+        return str(answer or "").strip()
+    try:
+        if inspect.iscoroutinefunction(mode.ask):
+            answer = await asyncio.wait_for(mode.ask(question, options),
+                                            mode.ask_timeout)
+        else:
+            # A sync asker (input(), say) cannot be interrupted: it is waited
+            # for in a thread, and left behind if it overruns.
+            answer = await asyncio.wait_for(
+                asyncio.to_thread(mode.ask, question, options), mode.ask_timeout)
+            if inspect.isawaitable(answer):
+                answer = await asyncio.wait_for(answer, mode.ask_timeout)
+    except asyncio.TimeoutError:
+        return None
+    return str(answer or "").strip()
+
+
 def _ask_tool(mode: Mode) -> Tool:
+    from .runtime.approvals import match_option
+
     async def ask_user(question: str, options: list[str] | None = None,
-                       ctx: ToolContext | None = None) -> str:
+                       allow_other: bool = False,
+                       ctx: ToolContext | None = None) -> Any:
         notebook = _notebook(ctx, "ask_user")
-        if not str(question).strip():
+        question = str(question).strip()
+        if not question:
             raise ToolError("there is no question to ask", tool="ask_user")
+        offered = [" ".join(str(o).split()) for o in options or [] if str(o).strip()]
         if notebook.questions >= mode.max_questions:
             return (f"You have asked {mode.max_questions} questions, which is the "
                     "limit for one run. Decide this one yourself and say what you "
                     "assumed.")
+        if mode.ask is None:
+            if not (ctx is not None and ctx.state.get("pausable")):
+                return ("There is nobody to ask right now. Make the reasonable "
+                        "assumption and say what you assumed.")
+            notebook.questions += 1
+            # Nobody here to answer: the run stops, and the question is stored.
+            return AskPending(question, tuple(offered), allow_other, mode.ask_default)
         notebook.questions += 1
-        assert mode.ask is not None
-        answer = mode.ask(question, list(options or []))
-        if inspect.isawaitable(answer):
-            answer = await answer
-        answer = str(answer or "").strip()
-        return answer or ("(no answer) — make the reasonable assumption and say "
-                          "what you assumed.")
+        for _ in range(_ASK_ATTEMPTS):
+            answer = await _put(mode, question, offered)
+            if not answer:
+                return _no_answer(mode)
+            if not offered or allow_other:
+                return match_option(answer, offered) or answer
+            chosen = match_option(answer, offered)
+            if chosen is not None:
+                return chosen
+        return (f"The answer {answer!r} is not one of the options offered "
+                f"({', '.join(offered)}). " + _no_answer(mode))
 
     return Tool(
         ask_user,
@@ -563,7 +873,11 @@ def _ask_tool(mode: Mode) -> Tool:
                              "description": "One clear question, with the context "
                                             "needed to answer it."},
                 "options": {"type": "array", "items": {"type": "string"},
-                            "description": "The choices, if there are only a few."},
+                            "description": "The choices, if there are only a few. "
+                                           "The answer will be one of them."},
+                "allow_other": {"type": "boolean",
+                                "description": "Accept an answer that is not one "
+                                               "of the options."},
             },
             "required": ["question"],
         },
@@ -624,11 +938,16 @@ def _depth(value: str | None) -> tuple[str, str | None]:
     return name, name
 
 
-def chat(depth: str | None = None, *, max_steps: int | None = None) -> Mode:
+def chat(depth: str | None = None, *, max_steps: int | None = None,
+         max_usd: float | None = None, max_seconds: float | None = None) -> Mode:
     """A conversation: quick turns, and the thread kept between them."""
+    if _wants_auto(depth):
+        return _auto(chat, {"max_steps": max_steps, "max_usd": max_usd,
+                            "max_seconds": max_seconds})
     level, tier = _depth(depth)
+    usd, seconds = _spend("chat", level, tier, max_usd, max_seconds)
     return Mode(
-        name="chat", depth=level, tier=tier,
+        name="chat", depth=level, tier=tier, max_usd=usd, max_seconds=seconds,
         description="A conversation that keeps its thread between turns.",
         max_steps=max_steps or {"fast": 6, "balanced": 12, "deep": 20}[level],
         conversational=True,
@@ -648,7 +967,9 @@ def chat(depth: str | None = None, *, max_steps: int | None = None) -> Mode:
 
 def research(depth: str | None = None, *, min_sources: int | None = None,
              verify_sources: bool = True, helpers: int | None = None,
-             max_steps: int | None = None, report: str = "report.md") -> Mode:
+             max_steps: int | None = None, report: str = "report.md",
+             follow_ups: bool = True, max_usd: float | None = None,
+             max_seconds: float | None = None) -> Mode:
     """A cited report: plan the questions, read, record sources, cite by number.
 
     Args:
@@ -659,18 +980,26 @@ def research(depth: str | None = None, *, min_sources: int | None = None,
         helpers: how many specialists it may spin up to read in parallel.
         max_steps: the step ceiling, if the depth's own is not right.
         report: the artefact the finished report is kept as; "" keeps none.
+        follow_ups: the next run is a follow-up about the same report — the
+            same conversation, the same numbered sources. `agent.new_session()`
+            starts a new report. False: every run is a report of its own.
+        max_usd, max_seconds: spend ceilings for a run, instead of the depth's.
     """
+    if _wants_auto(depth):
+        return _auto(research, {k: v for k, v in locals().items() if k != "depth"})
     level, tier = _depth(depth)
+    usd, seconds = _spend("research", level, tier, max_usd, max_seconds)
     table = {"fast": (12, 2, 0), "balanced": (30, 4, 3), "deep": (60, 8, 6)}
     steps, sources, parallel = table[level]
     need = sources if min_sources is None else min_sources
     return Mode(
-        name="research", depth=level, tier=tier,
+        name="research", depth=level, tier=tier, max_usd=usd, max_seconds=seconds,
+        cite_figures=True,
         description="A cited report built from sources the agent read and recorded.",
         max_steps=max_steps or steps,
         helpers=parallel if helpers is None else helpers,
         todos=True, sources=True, min_sources=need, verify_sources=verify_sources,
-        report=report,
+        report=report, conversational=follow_ups,
         opening=("You are doing research. The deliverable is a report someone else "
                  "can check, so every claim in it has to lead back to something you "
                  "read."),
@@ -693,6 +1022,11 @@ def research(depth: str | None = None, *, min_sources: int | None = None,
                  "date or a quotation without one."),
             ("", "Where sources disagree, say so and cite both. Where you found "
                  "nothing, say that — do not fill the gap."),
+            ("", "A follow-up question is about the same report: the sources "
+                 "already recorded in this conversation keep their numbers. Answer "
+                 "from them where they hold the answer, cite them by the same "
+                 "numbers, and read and record only what is new — do not start "
+                 "the research again."),
         ),
         closing=("Write the report itself: the answer first, then the evidence for "
                  "it. Do not add a list of sources at the end — it is appended from "
@@ -708,31 +1042,47 @@ def research(depth: str | None = None, *, min_sources: int | None = None,
 def cowork(depth: str | None = None, *, ask: Asker | None = None,
            documents: bool = True, python: bool = False,
            helpers: int | None = None, max_steps: int | None = None,
-           max_questions: int = 5) -> Mode:
+           max_questions: int = 5, ask_timeout: float | None = None,
+           ask_default: str = "", confirm_plan: bool = False,
+           max_usd: float | None = None, max_seconds: float | None = None) -> Mode:
     """A task handed over and carried through: a plan, a workspace, files back.
 
     Args:
         depth: `fast` (a short task, alone), `balanced`, or `deep` (a long task,
             with helpers working in parallel).
         ask: `ask(question, options)` — sync or async — answers the agent's
-            questions. Without it the agent cannot ask, and is told to assume.
+            questions. Without it, on a harness that keeps approvals, a
+            question stops the run until `agent.answer(id, text)`; on one
+            that does not, the agent cannot ask and is told to assume.
         documents: give it `parse_document` for PDFs, DOCX, CSV and the rest.
         python: give it `run_python` in the workspace. Every run asks for
             approval, so the harness needs an approver.
         helpers: how many specialists it may spin up to work in parallel.
         max_steps: the step ceiling, if the depth's own is not right.
         max_questions: how many times it may ask in one run.
+        ask_timeout: seconds to wait for an answer before going on without one.
+        ask_default: the answer it goes on with then; "" means it assumes.
+        confirm_plan: put the first todo list of each run to the person, and do
+            nothing else until they say yes. Anything but yes is read to the
+            agent as what to change. Needs `ask`, or a harness that keeps
+            approvals.
+        max_usd, max_seconds: spend ceilings for a run, instead of the depth's.
     """
+    if _wants_auto(depth):
+        return _auto(cowork, {k: v for k, v in locals().items() if k != "depth"})
     level, tier = _depth(depth)
+    usd, seconds = _spend("cowork", level, tier, max_usd, max_seconds)
     table = {"fast": (25, 0), "balanced": (60, 3), "deep": (120, 8)}
     steps, parallel = table[level]
     return Mode(
-        name="cowork", depth=level, tier=tier,
+        name="cowork", depth=level, tier=tier, max_usd=usd, max_seconds=seconds,
         description="A task carried through in a workspace, with files handed back.",
         max_steps=max_steps or steps,
         helpers=parallel if helpers is None else helpers,
         workspace=True, conversational=True, todos=True,
-        ask=ask, max_questions=max_questions, documents=documents, python=python,
+        ask=ask, asks=True, max_questions=max_questions, ask_timeout=ask_timeout,
+        ask_default=ask_default, confirm_plan=confirm_plan,
+        documents=documents, python=python,
         collect_files=True,
         opening=("You are working alongside a person on a task they have handed "
                  "over. Carry it through to a finished result — do not hand back a "
@@ -756,6 +1106,10 @@ def cowork(depth: str | None = None, *, ask: Asker | None = None,
             ("spawn_agent", "Parts that do not depend on each other can run side "
                             "by side: `spawn_agent` one specialist per part, in the "
                             "same turn, and check what each hands back."),
+            *((("", "Your first todo list is shown to the person for approval. "
+                    "Write it, then wait: do nothing else until they say yes, and "
+                    "if they ask for changes, write the list again."),)
+              if confirm_plan else ()),
             ("ask_user", "`ask_user` is for a decision that is the person's to "
                          "make and that changes what you do next. Do not ask for "
                          "what you can look up or reasonably assume."),
@@ -775,16 +1129,22 @@ def cowork(depth: str | None = None, *, ask: Asker | None = None,
     )
 
 
-def voice(depth: str | None = None, *, max_steps: int | None = None) -> Mode:
+def voice(depth: str | None = None, *, max_steps: int | None = None,
+          max_usd: float | None = None, max_seconds: float | None = None) -> Mode:
     """Spoken conversation: answers written for the ear, and kept short.
 
     For an agent behind a `VoiceAgent` or a `RealtimeAgent`. The thread is kept
     by whichever of those is running it, because only it knows how much of an
     answer was actually heard before the person spoke over it.
     """
+    if _wants_auto(depth):
+        return _auto(voice, {"max_steps": max_steps, "max_usd": max_usd,
+                             "max_seconds": max_seconds})
     level, tier = _depth(depth if depth is not None else "fast")
+    tier = tier if depth is not None else None
+    usd, seconds = _spend("voice", level, tier, max_usd, max_seconds)
     return Mode(
-        name="voice", depth=level, tier=tier if depth is not None else None,
+        name="voice", depth=level, tier=tier, max_usd=usd, max_seconds=seconds,
         description="Spoken conversation: short, plain, written for the ear.",
         max_steps=max_steps or {"fast": 6, "balanced": 10, "deep": 16}[level],
         opening=("You are speaking aloud with someone, and everything you write "
@@ -835,7 +1195,8 @@ def resolve_mode(mode: str | Mode | None, depth: str | None = None) -> Mode | No
                 "or \"cowork\"")
         return None
     if isinstance(mode, Mode):
-        if depth is None or _depth(depth)[0] == mode.depth:
+        if depth is None or (mode.auto and _wants_auto(depth)) or (
+                not _wants_auto(depth) and _depth(depth)[0] == mode.depth):
             return mode
         raise ConfigurationError(
             f"this {mode.name} mode was built at depth {mode.depth!r}; pass the "

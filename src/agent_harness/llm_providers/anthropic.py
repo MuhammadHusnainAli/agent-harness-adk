@@ -19,6 +19,7 @@ from ..types import (
     MediaBlock,
     Message,
     ModelResponse,
+    ProviderBlock,
     StreamEvent,
     TextBlock,
     ThinkingBlock,
@@ -27,6 +28,7 @@ from ..types import (
     Usage,
 )
 from .base import (
+    BatchStatus,
     CompletionRequest,
     Provider,
     ProviderField,
@@ -47,7 +49,9 @@ _STOP_MAP = {
     "tool_use": "tool_use",
     "max_tokens": "max_tokens",
     "stop_sequence": "stop_sequence",
-    "pause_turn": "tool_use",
+    # A long hosted search or code run stopped part-way: send the turn back as
+    # it is and the model carries on.
+    "pause_turn": "pause_turn",
     "refusal": "error",
 }
 
@@ -68,6 +72,35 @@ def _adaptive(model: str) -> bool:
 #: Claude's effort levels. `none` is handled by switching thinking off.
 _EFFORTS = ("low", "medium", "high", "xhigh", "max")
 
+#: The tool versions and the beta flags that switch them on. A hosted tool's
+#: `version=` picks a newer one without waiting for a release.
+_HOSTED = {
+    "web_search": ("web_search_20250305", None),
+    "code_execution": ("code_execution_20250825", "code-execution-2025-08-25"),
+    "computer": ("computer_20250124", "computer-use-2025-01-24"),
+}
+_FILES_BETA = "files-api-2025-04-14"
+#: Dollars per web search, on top of the tokens.
+_SEARCH_PRICE = 0.01
+
+
+def _readable(block: dict[str, Any]) -> str:
+    """What a server tool block found, as text a person (or a source check) can read."""
+    kind = block.get("type", "")
+    if kind == "server_tool_use":
+        return f"{block.get('name', 'tool')}: {json.dumps(block.get('input') or {})}"
+    content = block.get("content")
+    if isinstance(content, list):
+        lines = [f"{r.get('title') or ''} — {r.get('url') or ''}".strip(" —")
+                 for r in content if isinstance(r, dict)]
+        return "\n".join(line for line in lines if line)
+    if isinstance(content, dict):
+        out = [str(content.get(k)) for k in ("stdout", "stderr") if content.get(k)]
+        if content.get("error_code"):
+            out.append(f"error: {content['error_code']}")
+        return "\n".join(out)
+    return ""
+
 
 class AnthropicStream:
     """Folds Anthropic stream events into StreamEvents and, at the end, a response.
@@ -76,9 +109,11 @@ class AnthropicStream:
     event stream, Vertex from SSE again.
     """
 
-    def __init__(self, provider: AnthropicProvider, model: str) -> None:
+    def __init__(self, provider: AnthropicProvider, model: str,
+                 computer: Any = None) -> None:
         self.provider = provider
         self.model = model
+        self.computer = computer
         self.blocks: dict[int, dict[str, Any]] = {}
         self.usage = Usage(calls=1)
         self.stop_reason = "end_turn"
@@ -128,6 +163,10 @@ class AnthropicStream:
                 self.usage.cache_read_tokens = u["cache_read_input_tokens"]
             if u.get("cache_creation_input_tokens") is not None:
                 self.usage.cache_write_tokens = u["cache_creation_input_tokens"]
+            searches = (u.get("server_tool_use") or {}).get("web_search_requests")
+            if searches is not None:
+                self.usage.hosted_calls = int(searches)
+                self.usage.hosted_cost_usd = round(int(searches) * _SEARCH_PRICE, 8)
         elif etype == "error":
             raise self.provider._stream_error(data.get("error") or {})
         return out
@@ -142,7 +181,7 @@ class AnthropicStream:
                 except json.JSONDecodeError:
                     slot["input"] = {}
             slot.pop("_json", None)
-            for block in AnthropicProvider._decode_blocks([slot]):
+            for block in AnthropicProvider._decode_blocks([slot], computer=self.computer):
                 final.append(block)
                 if isinstance(block, ToolUseBlock):
                     out.append(StreamEvent(type="tool_call", data={
@@ -179,6 +218,8 @@ class AnthropicProvider(Provider):
         "streaming", "tools", "vision", "thinking", "json_schema", "prompt_caching",
         "list_models"})
     parameters: ClassVar[frozenset[str]] = frozenset({"temperature", "top_p", "top_k"})
+    hosted_tools: ClassVar[frozenset[str]] = frozenset(
+        {"web_search", "code_execution", "computer"})
 
     def _plan(self, req: CompletionRequest, plan: ParameterPlan) -> None:
         """Claude's rules, which the API enforces with a 400 if broken."""
@@ -247,6 +288,10 @@ class AnthropicProvider(Provider):
     # ---- encoding -----------------------------------------------------
     @staticmethod
     def _encode_block(block: Any) -> dict[str, Any] | None:
+        if isinstance(block, ProviderBlock):
+            # Claude's own search and code results go back as Claude sent them.
+            return dict(block.data) if block.provider == "anthropic" and block.resend \
+                else None
         if isinstance(block, TextBlock):
             return {"type": "text", "text": block.text}
         if isinstance(block, ThinkingBlock):
@@ -258,6 +303,11 @@ class AnthropicProvider(Provider):
             return {"type": "thinking", "thinking": block.thinking,
                     "signature": block.signature}
         if isinstance(block, ToolUseBlock):
+            native = getattr(block, "native", None)
+            if isinstance(native, dict) and native.get("provider") == "anthropic":
+                # A computer action, back in Claude's own words.
+                return {"type": "tool_use", "id": block.id, "name": block.name,
+                        "input": native.get("input") or {}}
             return {"type": "tool_use", "id": block.id, "name": block.name,
                     "input": block.input}
         if isinstance(block, ToolResultBlock):
@@ -266,6 +316,8 @@ class AnthropicProvider(Provider):
         if isinstance(block, (ImageBlock, DocumentBlock)) and (
                 isinstance(block, ImageBlock) or block.media_type == "application/pdf"):
             kind = "image" if isinstance(block, ImageBlock) else "document"
+            if block.file_id and block.file_provider == "anthropic":
+                return {"type": kind, "source": {"type": "file", "file_id": block.file_id}}
             if block.url and not block.inline:
                 return {"type": kind, "source": {"type": "url", "url": block.url}}
             data = media_data(block)
@@ -305,11 +357,12 @@ class AnthropicProvider(Provider):
         }
         if system_parts:
             payload["system"] = "\n\n".join(system_parts)
-        if req.tools:
+        hosted = self._hosted_tools(req)
+        if req.tools or hosted:
             payload["tools"] = [
                 {"name": t.name, "description": t.description, "input_schema": t.parameters}
                 for t in req.tools
-            ]
+            ] + hosted
             if req.tool_choice == "any":
                 payload["tool_choice"] = {"type": "any"}
             elif req.tool_choice == "none":
@@ -351,12 +404,62 @@ class AnthropicProvider(Provider):
         payload.update(req.extra)
         return payload
 
+    def _hosted_tools(self, req: CompletionRequest) -> list[dict[str, Any]]:
+        """Claude's own tools, in its tool list beside the functions."""
+        if not req.hosted:
+            return []
+        self.check_hosted(req)
+        out: list[dict[str, Any]] = []
+        for tool in req.hosted:
+            o = tool.options
+            version = o.get("version") or _HOSTED[tool.kind][0]
+            if tool.kind == "web_search":
+                spec: dict[str, Any] = {"type": version, "name": "web_search"}
+                for key in ("max_uses", "allowed_domains", "blocked_domains"):
+                    if o.get(key) is not None:
+                        spec[key] = o[key]
+                if o.get("user_location"):
+                    spec["user_location"] = {"type": "approximate", **o["user_location"]}
+            elif tool.kind == "code_execution":
+                spec = {"type": version, "name": "code_execution"}
+            else:
+                spec = {"type": version, "name": "computer",
+                        "display_width_px": o.get("width", 1280),
+                        "display_height_px": o.get("height", 800)}
+            out.append(spec)
+        return out
+
+    def _betas(self, req: CompletionRequest) -> dict[str, str]:
+        """The beta flags this request needs: hosted tools, files by reference."""
+        flags = [_HOSTED[t.kind][1] for t in req.hosted if _HOSTED[t.kind][1]]
+        if any(getattr(b, "file_id", None) and getattr(b, "file_provider", "") ==
+               "anthropic" for m in req.messages for b in m.content):
+            flags.append(_FILES_BETA)
+        return {"anthropic-beta": ",".join(dict.fromkeys(flags))} if flags else {}
+
     # ---- decoding -----------------------------------------------------
     @staticmethod
-    def _decode_blocks(raw_blocks: list[dict[str, Any]]) -> list[Any]:
+    def _decode_blocks(raw_blocks: list[dict[str, Any]], *,
+                       computer: Any = None) -> list[Any]:
+        from ..hosted import COMPUTER, native_action
+
         blocks: list[Any] = []
         for b in raw_blocks:
             kind = b.get("type")
+            if kind == "tool_use" and computer is not None and b.get("name") == COMPUTER:
+                o = computer.options
+                blocks.append(ToolUseBlock(
+                    id=b.get("id", ""), name=COMPUTER,
+                    input=native_action("anthropic", COMPUTER, b.get("input") or {},
+                                        width=o.get("width", 1280),
+                                        height=o.get("height", 800)),
+                    native={"provider": "anthropic", "input": b.get("input") or {}}))
+                continue
+            if kind == "server_tool_use" or (kind or "").endswith("_tool_result"):
+                # Claude ran it. Kept to be sent back, never run here.
+                blocks.append(ProviderBlock(provider="anthropic", kind=kind, data=b,
+                                            text=_readable(b)))
+                continue
             if kind == "text":
                 blocks.append(TextBlock(text=b.get("text", "")))
             elif kind == "thinking":
@@ -373,19 +476,26 @@ class AnthropicProvider(Provider):
     @staticmethod
     def _usage(raw: dict[str, Any]) -> Usage:
         u = raw.get("usage") or {}
+        searches = int((u.get("server_tool_use") or {}).get("web_search_requests") or 0)
         return Usage(
             input_tokens=u.get("input_tokens") or 0,
             output_tokens=u.get("output_tokens") or 0,
             cache_read_tokens=u.get("cache_read_input_tokens") or 0,
             cache_write_tokens=u.get("cache_creation_input_tokens") or 0,
-            calls=1,
+            calls=1, hosted_calls=searches,
+            hosted_cost_usd=round(searches * _SEARCH_PRICE, 8),
         )
+
+    @staticmethod
+    def _computer(req: CompletionRequest) -> Any:
+        return next((t for t in req.hosted if t.kind == "computer"), None)
 
     def _decode(self, raw: dict[str, Any], req: CompletionRequest,
                 latency_ms: float) -> ModelResponse:
         if raw.get("type") == "error":
             raise self._stream_error(raw.get("error") or {})
-        blocks = self._decode_blocks(raw.get("content") or [])
+        blocks = self._decode_blocks(raw.get("content") or [],
+                                     computer=self._computer(req))
         stop = _STOP_MAP.get(raw.get("stop_reason") or "end_turn", "end_turn")
         if stop == "error":
             detail = (raw.get("stop_details") or {}).get("explanation", "request refused")
@@ -411,24 +521,97 @@ class AnthropicProvider(Provider):
     async def complete(self, req: CompletionRequest) -> ModelResponse:
         started = time.perf_counter()
         raw = await self._post(self._messages_path(req, False), self._payload(req),
-                               timeout=req.timeout)
+                               timeout=req.timeout, headers=self._betas(req))
         return self._decode(raw, req, (time.perf_counter() - started) * 1000)
 
     async def _raw_events(self, req: CompletionRequest) -> AsyncIterator[dict[str, Any]]:
         """Decoded stream events, before assembly. Bedrock overrides this."""
         lines = self._stream_lines(self._messages_path(req, True),
-                                   self._payload(req, stream=True), timeout=req.timeout)
+                                   self._payload(req, stream=True), timeout=req.timeout,
+                                   headers=self._betas(req))
         async for _, data in sse_events(lines):
             if data and data != "[DONE]":
                 yield json.loads(data)
 
     async def _stream(self, req: CompletionRequest) -> AsyncIterator[StreamEvent]:
-        state = AnthropicStream(self, req.model)
+        state = AnthropicStream(self, req.model, computer=self._computer(req))
         async for data in self._raw_events(req):
             for event in state.feed(data):
                 yield event
         for event in state.finish():
             yield event
+
+    # ---- files --------------------------------------------------------------
+    def uploads(self, block: MediaBlock) -> bool:
+        return type(self).name == "anthropic" and self.accepts(block)
+
+    async def upload(self, block: MediaBlock) -> MediaBlock:
+        """Into the Files API; sent by reference from then on."""
+        raw = await self._multipart(
+            "/v1/files", {}, filename=block.name or f"upload.{block.type}",
+            data=block.read(), media_type=block.media_type,
+            headers={"anthropic-beta": _FILES_BETA})
+        return block.model_copy(update={"file_id": raw["id"],
+                                        "file_provider": "anthropic", "data": ""})
+
+    # ---- batches ------------------------------------------------------------
+    _BATCH_STATE = {"in_progress": "running", "canceling": "running", "ended": "done"}
+
+    def _batch(self, raw: dict[str, Any]) -> BatchStatus:
+        counts = {k: int(v) for k, v in (raw.get("request_counts") or {}).items()}
+        state = self._BATCH_STATE.get(raw.get("processing_status", ""), "running")
+        if state == "done" and counts.get("canceled") and not counts.get("succeeded"):
+            state = "cancelled"
+        return BatchStatus(id=raw.get("id", ""), provider=self.name, state=state,
+                           counts=counts, raw=raw)
+
+    def _direct(self) -> None:
+        """The Files and Batches APIs are Anthropic's own, not Bedrock's or Vertex's."""
+        if type(self).name != "anthropic":
+            from ..errors import ConfigurationError
+
+            raise ConfigurationError(f"{self.name} has no batch API here — use the "
+                                     "Anthropic API directly")
+
+    async def batch_submit(self, requests: list[tuple[str, CompletionRequest]]) -> str:
+        self._direct()
+        body = {"requests": [{"custom_id": key, "params": self._payload(req)}
+                             for key, req in requests]}
+        flags = {f for _, req in requests for f in
+                 self._betas(req).get("anthropic-beta", "").split(",") if f}
+        raw = await self._post("/v1/messages/batches", body,
+                               headers={"anthropic-beta": ",".join(sorted(flags))}
+                               if flags else None)
+        return raw["id"]
+
+    async def batch_status(self, batch_id: str) -> BatchStatus:
+        self._direct()
+        return self._batch(await self._get(f"/v1/messages/batches/{batch_id}"))
+
+    async def batch_cancel(self, batch_id: str) -> BatchStatus:
+        self._direct()
+        return self._batch(await self._post(f"/v1/messages/batches/{batch_id}/cancel", {}))
+
+    async def batch_results(self, batch_id: str) -> dict[str, ModelResponse | ProviderError]:
+        status = await self.batch_status(batch_id)
+        url = status.raw.get("results_url") or f"/v1/messages/batches/{batch_id}/results"
+        out: dict[str, ModelResponse | ProviderError] = {}
+        for line in (await self._text(url)).splitlines():
+            if not line.strip():
+                continue
+            row = json.loads(line)
+            result = row.get("result") or {}
+            key = row.get("custom_id", "")
+            if result.get("type") == "succeeded":
+                message = result.get("message") or {}
+                out[key] = self._batched(self._decode(
+                    message, CompletionRequest(model=message.get("model", "")), 0.0))
+            else:
+                error = (result.get("error") or {}).get("error") or result.get("error") \
+                    or {"type": result.get("type", "errored")}
+                out[key] = self._stream_error(error if isinstance(error, dict)
+                                              else {"message": str(error)})
+        return out
 
     async def list_models(self) -> list[str]:
         models: list[str] = []

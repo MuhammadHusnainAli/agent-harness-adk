@@ -54,6 +54,10 @@ _EXCEPTION_STATUS = {
 class BedrockProvider(AnthropicProvider):
     """Anthropic models served by Bedrock, signed with SigV4."""
 
+    #: Claude's hosted tools are switched on by Anthropic API beta flags this
+    #: platform does not take; its own versions are not wired up here.
+    hosted_tools: ClassVar[frozenset[str]] = frozenset()
+
     name: ClassVar[str] = "bedrock"
     env_key: ClassVar[str] = ""          # signed, not keyed
     default_model: ClassVar[str] = "anthropic.claude-opus-5"

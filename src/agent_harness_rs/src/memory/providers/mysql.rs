@@ -185,10 +185,9 @@ impl SqlDriver for MySqlDriver {
         Some("ON DUPLICATE KEY UPDATE text = VALUES(text), updated = VALUES(updated)")
     }
 
-    async fn execute(&self, sql: &str, params: Vec<SqlValue>) -> Result<()> {
+    async fn execute(&self, sql: &str, params: Vec<SqlValue>) -> Result<u64> {
         let pool = self.pool().await?;
-        bind(sql, params).execute(&pool).await.map_err(|e| db_error("mysql", e))?;
-        Ok(())
+        Ok(bind(sql, params).execute(&pool).await.map_err(|e| db_error("mysql", e))?.rows_affected())
     }
 
     async fn fetch(&self, sql: &str, params: Vec<SqlValue>) -> Result<Vec<SqlRow>> {

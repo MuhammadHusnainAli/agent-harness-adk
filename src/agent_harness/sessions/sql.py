@@ -5,9 +5,8 @@ indexed columns, so "this user's chats, newest first" is one query the database
 answers from an index; the conversation itself is one JSON document beside them.
 
 A save is a single statement that only matches the version the session was
-loaded at. Each save also leaves its own mark on the row, and the save is
-confirmed by reading that mark back — which works the same on every driver,
-whatever it reports about rows affected.
+loaded at, and it went in if it changed a row. Each save also leaves its own
+mark on the row, which is read back only when a driver cannot count rows.
 """
 
 from __future__ import annotations
@@ -94,11 +93,16 @@ class SQLSessionStore(DurableSessionStore):
                 if await self._mark(session.id) is None:
                     raise
                 return False
+            return True
         else:
             assignments = ", ".join(f"{column} = ?" for column in _COLUMNS)
-            await db._execute(
+            changed = await db._execute(
                 db._q(f"UPDATE {t} SET {assignments} WHERE id = ? AND version = ?"),
                 (*values, session.id, expect))
+            # The row count is the answer. Reading our mark back is not: another
+            # process may have written on top of a write that did go in.
+            if changed is not None:
+                return changed == 1
         return await self._mark(session.id) == rev
 
     @staticmethod

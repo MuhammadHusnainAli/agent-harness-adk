@@ -113,6 +113,32 @@ router would have picked anyway.
 | `chat` steps | 6 | 12 | 20 |
 | `research` steps · sources needed · helpers | 12 · 2 · 0 | 30 · 4 · 3 | 60 · 8 · 6 |
 | `cowork` steps · helpers | 25 · 0 | 60 · 3 | 120 · 8 |
+| spend per run, `chat` · `research` · `cowork` | $0.05 · $0.25 · $0.50 | $0.25 · $1.50 · $3 | $1 · $6 · $15 |
+| time per run, `chat` · `research` · `cowork` | 1 · 5 · 10 min | 3 · 15 · 30 min | 10 · 45 · 90 min |
+
+The spend and time ceilings come with a named depth, so `fast` is cheap as well
+as quick. They fill only the parts of the agent's `budget` it left unset: a
+`Budget(max_usd=2)` keeps its $2. A run that reaches one stops cleanly with
+`stop_reason == "budget"`, like any budget. `modes.research("fast",
+max_usd=0.10)` sets a mode's own. With no depth named, there are none, as
+before.
+
+`depth="auto"` chooses the depth per run, from the task. Rules settle what
+they can: "comprehensive", "thorough" and long briefs are deep; "quickly",
+"briefly" and short questions are fast. Only when the rules cannot tell is
+the cheapest model asked, in one five-token call that is paid for and goes
+through the same rate limits, budget and governance as any call. The run then
+takes that depth's steps, tier, spend and instructions, wherever the agent did
+not set them itself:
+
+```python
+agent = Agent("analyst", mode="research", depth="auto", tools=[search, fetch])
+result = await agent.run("Quickly: what was Q3 revenue?")
+result.depth, result.depth_reason      # ("fast", "asked for 'quickly'")
+```
+
+An agent bound to one provider object keeps its own model whatever the depth,
+since a model picked by tier may not be one that provider serves.
 
 A mode only fills in what you left unset — `Agent(mode="cowork", max_steps=10)`
 takes ten steps, and `model=` is never overridden. To tune a mode itself, build it:
@@ -150,6 +176,19 @@ result.violations   # [] — or what the report still lacks
   one thing across the whole run.
 - With nothing to read with — no tool, no sub-agent — the run fails before the
   first model call, not after a report written from memory.
+- A sentence that gives a figure or a date and cites nothing ("Costs were
+  3.1M.") is sent back with that sentence quoted, so the agent adds `[n]` or
+  removes the figure. A citation anywhere in the sentence covers it. Model
+  names like "Q3" or "GPT-4", list numbering, code and the source list do not
+  count as figures.
+- **Follow-ups keep the ledger.** The next `run()` is a question about the
+  same report. It continues the conversation, and `[2]` still means the
+  second source. The agent answers from what is recorded where it can,
+  reads and records only what is new (numbered on from the last), and the
+  answer's source list is built from the same ledger. A source that an
+  earlier turn read but did not record can still be recorded. `agent.new_session()`
+  starts a new report. `modes.research(follow_ups=False)` makes every run a
+  report of its own, as before.
 
 **Cowork** is the long one. Give it a folder and a task:
 
@@ -168,13 +207,33 @@ result.artifacts    # every file created or changed in the workspace, with its p
 - `todo_write` is the plan, and it is binding: the run may not finish while an
   item is pending or in progress. Dropping one means marking it `skipped` with a
   note saying why.
-- Without an `ask` handler there is no `ask_user` tool, and the agent is told to
-  make the reasonable assumption and say what it assumed.
+- `modes.cowork(confirm_plan=True)` puts the first todo list of each run to
+  the person ("Here is my plan. Shall I go ahead?"). Until they say yes, every
+  tool but the plan's own is refused. Any other answer is given to the agent
+  as what to change, and the revised list is put to them again. It asks
+  through the `ask` handler; with none, on a harness that keeps approvals,
+  the plan waits in the store and `agent.answer(id, "yes")` starts the work.
+  No answer is not a yes, unless `ask_default="yes"`.
+- Without an `ask` handler, on a harness that keeps
+  [approvals](#approvals-that-outlive-the-process), a question stops the run and
+  is stored; `agent.answer(id, "Word")` carries it on later, from any process.
+  With neither there is no `ask_user` tool, and the agent is told to make the
+  reasonable assumption and say what it assumed.
+- Where the agent offers options, the answer must be one of them (its text in
+  any case, or its number) unless it allowed another. An in-process handler
+  that answers something else is asked again once.
+  `ask_timeout=` gives up waiting, and `ask_default=` is the answer the agent
+  goes on with then.
 - `python=True` adds `run_python` in the workspace. On this machine it asks for
   approval on every call, like the shell — a mode never loosens the permission
   gate. Give it a [sandbox](#sandboxes-somewhere-else-to-work) and it has a shell
   it can simply use.
 - The conversation is kept, so "now make it shorter" works on the same files.
+  So is the todo list. It is stored with the session
+  (`session.metadata["notebook"]`), so the next turn, in this process or after
+  `agent.resume(session_id)` in another, starts with the list the last turn
+  ended with. An item left open is still binding. The question limit counts
+  per turn.
 
 Three things hold in every mode:
 
@@ -1883,6 +1942,47 @@ The parent gets that as the sub-agent's result and carries on. `result.stop_reas
 is `"budget"` and `result.budget_exceeded` names the axis. Pass
 `Budget(..., on_exceed="raise")` if you would rather it were an error.
 
+### Limits every replica shares
+
+By default each process keeps its own rate limit, spend and circuit breakers.
+Ten replicas then allow ten times the requests per minute and ten times the
+budget, and each one discovers a dead provider for itself. `shared=` keeps all
+three in one store:
+
+```python
+harness = Harness(
+    shared="redis://cache:6379/0",            # or "postgresql://…", "sqlite:///…"
+    budget=Budget(max_usd=50), budget_period=86_400,     # $50 a day, all replicas
+    rate_limit=RateLimit(requests_per_minute=600, tokens_per_minute=400_000),
+)
+await harness.ledger.spent()      # {"usd": 12.4, "tokens": …, "calls": …, "in_flight": 3}
+```
+
+- **Requests and tokens per minute** use the same sliding window as the
+  in-process limiter, so the limit holds in any 60 seconds, not just on
+  average. `max_concurrent` is still per process.
+- **The budget** (`max_usd`, `max_tokens`) is one total. Before each model call
+  a hold is placed for what a call has cost on average so far. A call starts
+  only if spent + every hold in flight + its own stays inside the ceiling.
+  When nothing else is in flight, it may be the one call that crosses the
+  ceiling, as in a single process. So across any number of replicas the
+  ceiling is crossed by about one call, not one call per replica. A hold left
+  by a process that died lapses after 15 minutes. `budget_period` makes it a
+  total per period. `await harness.ledger.reset()` starts it again for
+  everyone. A run stopped by the shared budget says so: "The budget shared by
+  every process is exceeded".
+- **Circuit breakers** are kept per provider endpoint. Failures seen by any
+  replica count toward opening it. Once it is half open, one replica probes
+  the provider while the others wait, and that probe is a lease, so a replica
+  that dies mid-probe does not keep the circuit shut.
+
+`shared=True` keeps the limits in the database the sessions are in, on the same
+connections, for example `Harness.on("postgresql://…", shared=True)`. Any store
+with a compare-and-set works: `SharedState` is `read`, `write` (refused
+unless the version still matches) and `delete`. SQL (SQLite, PostgreSQL,
+MySQL) and Redis ship. `shared_scope=` prefixes every key, so two harnesses
+that must not share limits can still share one store.
+
 ## When a model cannot be reached
 
 ```python
@@ -2199,6 +2299,26 @@ The run picks up in the step it stopped in. What that means, exactly:
   neither list it nor resume it. `self_approval=False` stops that user
   approving their own.
 
+A question works the same way. A cowork agent with no `ask` handler, on a
+harness that keeps approvals, stops at `ask_user` and the question is stored:
+
+```python
+result = await agent.run("Write up the quarter.")
+result.output             # "Waiting for an answer: writer asks: Which format? (PDF / Word)."
+result.approval.questions[0].options      # ["PDF", "Word"]
+
+result = await agent.answer(result.approval.id, "word")    # later, any process
+```
+
+`agent.answer` stores the answer and resumes the run. The answer is checked
+against the options and saved as the option's own text ("Word"). An answer that
+names no option is refused, unless the agent allowed another. The model sees it
+as the result of the `ask_user` call it made, and is not asked again.
+`approvals.answer(id, text, by=)` only stores the answer, and `deny` leaves the
+question unanswered. A question still unanswered after `modes.cowork(
+ask_timeout=…)` seconds expires, and resuming it gives the agent
+`ask_default`.
+
 Where it is kept is where the chats are: `approvals=True` uses the session
 database (PostgreSQL, MySQL, SQLite, MongoDB, Redis, DynamoDB, a storage
 account), `Harness.local()` a directory, `Harness.on(url)` turns it on by
@@ -2209,14 +2329,157 @@ for how long. From the shell:
 ```bash
 agent-harness approvals --state .harness                     # what is waiting
 agent-harness approvals approve apr_9f2c --by maria --note "checked"
+agent-harness approvals answer apr_7d1e --text Word --by ada
 agent-harness approvals resume apr_9f2c --tools              # with the run's own options
 ```
 
-A run pauses only where it can be picked up: at the top of a conversation. A
-sub-agent, a workflow's tool step, a voice turn and an agent mid-handoff are
-still refused when nobody is there to ask, as before — and governance's
-`require_approval` rules still wait in the process that asked.
-`examples/23_approvals.py` plays the whole of it over a SQLite file.
+### However deep it is asked
+
+A request made three levels down stops the whole tree, and one resume carries
+the whole tree on:
+
+```python
+result = await lead.run("Order 4182 was charged twice.")   # lead → manager → clerk
+result.approval.describe()
+# 'lead → manager → clerk wants to run refund(order_id="4182", amount=40)'
+
+await harness.approvals.approve(result.approval.id, by="maria")   # any process
+result = await lead.resume_approval(result.approval.id)
+```
+
+The clerk's run stops with its record. The manager's `delegate` call waits on
+it, so the manager's run stops too, with the clerk's record inside its own.
+The lead's run stops the same way, and only the lead's record is stored.
+Resuming works downwards: each level finishes the step it stopped in by
+carrying on the run below from that run's record. So nothing that had
+finished runs again, and no level is asked again what to do. A specialist
+written at run time (`spawn_agent`) keeps its spec in the record, so a new
+process builds the same specialist again. `approval.leaves()` gives every
+decision with the agents above it, and `summary()["calls"]` gives each one's
+`path`.
+
+The same holds everywhere a run is driven for something else:
+
+- **Handoff chains.** A conversation handed to `billing` stops in billing and
+  is resumed from the agent first asked (`triage.resume_approval(id)`).
+  Billing carries on, may hand on again, and keeps the conversation for the
+  next turn.
+- **Workflows.** A tool step that asks first, or an agent step whose agent
+  stops, ends the run with `status == "paused"` and `result.approval`.
+  `workflow.resume_approval(id)` runs the workflow again from its inputs:
+  every step that had finished returns its recorded result and is not run
+  again, and the step that stopped picks up where it stopped. Steps inside
+  a `foreach` or a loop are told apart by pass.
+- **Orchestrator jobs.** A task whose worker stops waits. The tasks that do
+  not depend on it carry on, then the job stops and asks once for all of its
+  waiting tasks. `orchestrator.resume_approval(id)` carries each worker on and
+  finishes the job, without planning again or repeating finished tasks.
+- **Governance.** A `require_approval` rule with nobody in the process to ask
+  (no `approver` on the oversight desk) stops the run instead of waiting.
+  The stored call keeps the rule's quorum (`needs`: `approvers: 2` takes two
+  different people) and its rule against approving your own request. One no
+  declines it. On resume, governance checks who approved before the call
+  goes through.
+
+Without an approval store nothing changes: a sub-agent's request is refused,
+and governance waits in the process as before. A voice turn and an agent
+exposed with `as_tool()` still cannot pause, and neither can governance's
+approval of a model call (egress), which still waits in the process.
+`examples/23_approvals.py` plays the top-level case over a SQLite file.
+
+## Runs that outlive their worker
+
+`agent.run()` belongs to the process that called it. Kill that process and
+the run is lost. A run submitted to a queue belongs to the queue instead:
+
+```python
+harness = Harness(sessions="postgresql://user:pass@host/agents", jobs=True)
+support = Agent("support", tools=[find_order, refund], harness=harness)
+
+job = await support.submit("Order 4182 was charged twice.")   # returns at once
+
+# in each worker process — as many as you like, on as many machines
+await Worker(harness.jobs, {"support": support}, concurrency=4).serve()
+
+done = await harness.jobs.wait(job.id)
+done.status, done.result["output"]
+```
+
+A worker claims a run and holds it under a lease (a minute by default), which
+it renews with heartbeats. While the run goes, the worker writes it into the
+job record twice per step: when the step starts, and when the model has chosen
+its tools. If the worker dies, its lease runs out and another worker claims the
+run from what was written last:
+
+- **Finished steps are not done again**, and the model is not asked again what
+  the interrupted step was. The tools of that step, the one in flight, run a
+  second time. Nothing else does.
+- **Once.** A claim is a write the store refuses to a second taker; this is
+  the same claim code approvals use. Each later write (heartbeat, checkpoint,
+  result) carries the claim's token. So a worker that was only slow, and
+  whose run has since been taken over, is refused at its next write and
+  stops. It does not finish the run a second time.
+- **Retries resume.** A run that raises is tried again after `retry_delay`,
+  doubled each attempt, from its last checkpoint. A worker dying counts as an
+  attempt. After `max_attempts` (3) the run is `failed`, with the reason.
+- **Cancel.** `jobs.cancel(id)` stops a queued run from starting, and a
+  running one at its next step. `worker.stop()` hands its runs back to the
+  queue at once, to carry on elsewhere.
+- **Whose.** A job runs for the user and tenant `submit` took from the agent's
+  trace, in its own session. A `session_id=` continues that conversation.
+  `get`, `list` and `cancel` take `user_id=` / `tenant_id=`.
+  `job.history` says which worker held it and how each let go.
+
+`jobs=True` keeps the queue in the database the sessions are in: a table in
+SQL (SQLite, PostgreSQL, MySQL), or in Redis hashes and sorted sets with a
+stream that wakes idle workers. `Harness.local()` uses `jobs.db` in its
+directory, `Harness.on(url)` turns it on by itself, and a URL or a `JobStore`
+of your own works too. `JobQueue(store, lease=, max_attempts=, retry_delay=)`
+tunes it. A worker given `lambda job: build_agent(job)` instead of a mapping
+builds an agent per job, for example for a per-user trace.
+
+### On a timetable
+
+```python
+await reporter.schedule("Write the daily summary.",
+                        cron="0 9 * * 1-5", timezone="Europe/London",
+                        budget=Budget(max_usd=0.50), max_total_usd=20)
+await harness.schedules.add("billing", "Close the month.",
+                            rrule="FREQ=MONTHLY;BYDAY=-1FR;BYHOUR=17;BYMINUTE=0")
+await harness.schedules.add("ops", "Rotate the keys.", at=datetime(2026, 12, 1, 9, tzinfo=UTC))
+```
+
+A schedule is a record in the session database. It runs nothing itself:
+when due, it is queued as an ordinary job and the workers run it. Every
+worker also looks at the schedules while it waits for work (`tick=` seconds,
+one by default). A schedule is fired by a write the store refuses to a second
+taker, so any number of workers, in any number of processes, fire it once.
+
+- **When.** `cron=` takes five fields with lists, ranges, steps, names and
+  `@daily`. `rrule=` takes an RFC 5545 rule (FREQ, INTERVAL, COUNT, UNTIL,
+  BYMONTH, BYMONTHDAY, BYDAY with `-1FR` ordinals, BYHOUR, BYMINUTE,
+  BYSECOND, BYSETPOS, WKST, and an optional DTSTART line). `at=` is one time.
+  Both are parsed in the library and worked out on the wall clock of
+  `timezone=`. On the night the clocks go forward a skipped time does not run;
+  on the night they go back a doubled time runs once.
+  `schedule.upcoming(5)` shows the next times.
+- **Missed** (every worker was down): `missed="run_once"` (default) runs once
+  for everything missed, `"skip"` runs none of it, and `"run_all"` runs each
+  (up to 100). A run up to `grace` seconds late (300) is on time.
+- **Overlap** (due while its last run is still queued or running):
+  `overlap="skip"` (default) skips this one, `"allow"` runs both, and
+  `"replace"` cancels the last.
+- **Budget.** `budget=` is each run's ceiling, the stricter of it and the
+  agent's own. `max_total_usd=` is the schedule's lifetime cap: once its runs
+  have cost that, it stops and `stopped` says why.
+  `max_runs=` and `end=` end it too.
+- `pause`, `resume` (from now, without running what it missed while paused),
+  `run_now`, `delete`, `list`, and `history` for each schedule.
+
+A run that pauses for [approval](#approvals-that-outlive-the-process) finishes
+its job with `result["approval"]` set. A task is text; attachments are not
+queued. `examples/25_workers.py` kills a worker mid-run and lets a second
+finish it.
 
 ## Governance: the laws your agents run under
 
@@ -2389,6 +2652,55 @@ vendor as a preset — `OpenRouterProvider`, `GroqProvider`, `TogetherProvider`,
 `CerebrasProvider`, `OllamaProvider`, `LMStudioProvider`, `VLLMProvider` — plus
 `OpenAICompatibleProvider(base_url=...)` for any gateway or proxy.
 `register_provider("name", MyProvider)` adds your own.
+
+### The provider's own tools
+
+```python
+from agent_harness import Agent, hosted
+
+Agent("analyst", model="claude-sonnet-5",
+      tools=[hosted.web_search(max_uses=5), hosted.code_execution()])
+Agent("operator", model="claude-sonnet-5",
+      tools=[hosted.computer(BrowserComputer(), width=1280, height=800)])
+```
+
+`hosted.web_search`, `hosted.code_execution` and `hosted.computer` each return a
+`HostedTool`: the provider's own search, sandbox or computer-use tool. Use one
+when you want the provider's version instead of the library's. They are opt-in.
+A provider that does not have the tool refuses the request instead of running
+without it. OpenAI requests that carry one go through the Responses API.
+
+Search and code run at the provider. What they did comes back in the
+conversation as `ProviderBlock`s (`provider`, `kind`, `data`, and readable
+`text`). They are sent back to the same provider on the next turn and never to
+another one. `Usage.hosted_calls` and `Usage.hosted_cost_usd` count them.
+Computer use runs locally: each provider's actions are mapped to the same small
+set and carried out on the `Computer` you pass, behind the same permission gate
+as any other tool.
+
+### Batches: half the price, not now
+
+```python
+job = await summariser.batch({"q3": "Summarise Q3.", "q4": "Summarise Q4."})
+job.id                            # keep it; BatchJob.load(agent, id) picks it up anywhere
+await job.wait(poll=60)           # minutes to a day
+results = await job.results()     # {"q3": RunResult, "q4": RunResult}
+```
+
+`agent.batch(tasks)` sends one-turn tasks through Claude's Message Batches,
+OpenAI's Batch API or Gemini's batch mode. Each answer comes back as a
+`RunResult` under its key. No tools run in a batch. Input guardrails and the
+`model_egress` hook still apply, and the cost is charged to the budget once,
+when the results are read. `job.status()` and `job.cancel()` return a
+`BatchStatus`.
+
+### Large attachments
+
+An attachment over 20 MB is uploaded to the provider's file store first: Claude,
+OpenAI (for PDFs) or Gemini (for any file). The request then refers to it by
+`MediaBlock.file_id`, so the bytes are sent once. If the provider has no store
+for that kind of file, the call fails with a `ConfigurationError` and is not
+truncated.
 
 ### What does each provider need?
 
@@ -2783,11 +3095,13 @@ writes, spends or sends.
 
 ## Status
 
-0.1.0 — the first release. The public API above is what we intend to keep.
-Changes are recorded in [CHANGELOG.md](CHANGELOG.md).
+0.3.0. Changes are recorded in [CHANGELOG.md](CHANGELOG.md).
 
-Not in this release: provider-side batch APIs. OCR, PDF and
-DOCX parsing work through an optional install each rather than shipping in the
+The same library for Rust is [`agent-harness-adk`](https://crates.io/crates/agent-harness-adk)
+on crates.io, released under the same version number. Its
+[README](src/agent_harness_rs/README.md) lists what it does not have yet.
+
+OCR, PDF and DOCX parsing work through an optional install each rather than shipping in the
 default dependency set.
 
 ## Licence

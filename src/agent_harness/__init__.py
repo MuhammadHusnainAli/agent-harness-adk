@@ -33,6 +33,7 @@ from .errors import (
     GuardrailTripped,
     HarnessError,
     InvalidRequestError,
+    JobError,
     MaxStepsExceeded,
     MCPError,
     ModelNotFoundError,
@@ -230,6 +231,7 @@ from .types import (
     ImageBlock,
     Message,
     ModelResponse,
+    ProviderBlock,
     RunResult,
     Source,
     StreamEvent,
@@ -243,7 +245,7 @@ from .types import (
 )
 from .versioning import AgentVersion
 
-__version__ = "0.2.0"
+__version__ = "0.3.0"
 
 # MCP pulls in the HTTP stack, and most agents never touch it — so it loads on
 # first use. `from agent_harness import MCPServer` still works. Governance is
@@ -271,7 +273,21 @@ _LAZY = {"MCPServer": "mcp", "MCPClient": "mcp", "MCPManager": "mcp",
          # A browser is started only by an agent that browses.
          "Browser": "browser", "browser_tools": "browser", "computer_tool": "browser",
          "Computer": "browser", "BrowserComputer": "browser",
-         "DesktopComputer": "browser"}
+         "DesktopComputer": "browser",
+         # Limits shared across processes load when a harness is given a store.
+         "SharedState": "runtime.shared", "MemorySharedState": "runtime.shared",
+         "SQLSharedState": "runtime.shared", "RedisSharedState": "runtime.shared",
+         "SharedBudget": "runtime.shared", "SharedWindow": "runtime.shared",
+         "SharedCircuitBreaker": "runtime.shared", "shared_state": "runtime.shared",
+         # The job queue loads when a harness is given one.
+         "Job": "runtime.jobs", "JobQueue": "runtime.jobs", "Worker": "runtime.jobs",
+         "JobStore": "runtime.jobs", "MemoryJobStore": "runtime.jobs",
+         "SQLJobStore": "runtime.jobs", "RedisJobStore": "runtime.jobs",
+         "job_store": "runtime.jobs",
+         "Schedule": "runtime.schedules", "Schedules": "runtime.schedules",
+         "ScheduleError": "runtime.schedules", "Cron": "runtime.recurrence",
+         "RRule": "runtime.recurrence",
+         "BatchJob": "batch", "HostedTool": "hosted"}
 
 
 def __getattr__(name: str):
@@ -508,6 +524,7 @@ __all__ = [
     "AudioBlock",
     "VideoBlock",
     "DocumentBlock",
+    "ProviderBlock",
     # voice
     "VoiceAgent",
     "RealtimeAgent",
@@ -548,6 +565,31 @@ __all__ = [
     "make_search_tool",
     "KnowledgeBase",
     "vector_store",
+    "SharedState",
+    "MemorySharedState",
+    "SQLSharedState",
+    "RedisSharedState",
+    "SharedBudget",
+    "SharedWindow",
+    "SharedCircuitBreaker",
+    "shared_state",
+    "Job",
+    "JobQueue",
+    "Worker",
+    "JobStore",
+    "MemoryJobStore",
+    "SQLJobStore",
+    "RedisJobStore",
+    "job_store",
+    "JobError",
+    "Schedule",
+    "Schedules",
+    "ScheduleError",
+    "Cron",
+    "RRule",
+    "BatchJob",
+    "hosted",
+    "HostedTool",
     "VectorStore",
     "VectorRecord",
     "VectorHit",

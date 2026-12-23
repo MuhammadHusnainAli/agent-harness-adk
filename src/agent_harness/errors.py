@@ -116,11 +116,13 @@ class BudgetExceeded(HarnessError):
     """A spend ceiling, token cap, step cap or deadline was hit."""
 
     def __init__(self, message: str, *, kind: str = "", limit: float = 0.0,
-                 spent: float = 0.0) -> None:
+                 spent: float = 0.0, shared: bool = False) -> None:
         super().__init__(message)
         self.kind = kind
         self.limit = limit
         self.spent = spent
+        #: The ceiling is the one every process shares (`Harness(shared=…)`).
+        self.shared = shared
 
 
 class GuardrailTripped(HarnessError):
@@ -143,6 +145,11 @@ class OutputContractError(HarnessError):
 class ApprovalError(HarnessError):
     """An approval could not be given, taken or resumed: it does not exist, is
     still waiting, was already answered, or was already resumed."""
+
+
+class JobError(HarnessError):
+    """A queued run could not be found, taken, or changed: it does not exist, it
+    is someone else's, or it has already finished."""
 
 
 class SessionConflict(HarnessError):

@@ -122,10 +122,9 @@ impl SqlDriver for PgDriver {
         Some("ON CONFLICT (doc_key) DO UPDATE SET text = EXCLUDED.text, updated = EXCLUDED.updated")
     }
 
-    async fn execute(&self, sql: &str, params: Vec<SqlValue>) -> Result<()> {
+    async fn execute(&self, sql: &str, params: Vec<SqlValue>) -> Result<u64> {
         let pool = self.pool().await?;
-        bind_pg(sql, params).execute(&pool).await.map_err(|e| db_error("postgres", e))?;
-        Ok(())
+        Ok(bind_pg(sql, params).execute(&pool).await.map_err(|e| db_error("postgres", e))?.rows_affected())
     }
 
     async fn fetch(&self, sql: &str, params: Vec<SqlValue>) -> Result<Vec<SqlRow>> {

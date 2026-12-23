@@ -7,12 +7,12 @@ tools, skills, prompts, model providers, and the runtime rails underneath them
 This is the Rust port of the Python package
 [`agent-harness-adk`](https://pypi.org/project/agent-harness-adk/). The concepts
 and names match, and so does the JSON: a session saved by one can be read by
-the other. The port is happening milestone by milestone; [`track.md`](track.md)
-shows what is done and what is pending.
+the other. Both packages are released together under one version number, but
+the port is still catching up: see [Not ported yet](#not-ported-yet).
 
 ```toml
 [dependencies]
-agent-harness-adk = "0.1"
+agent-harness-adk = "0.3"
 tokio = { version = "1", features = ["macros", "rt-multi-thread"] }
 schemars = "1"
 serde = { version = "1", features = ["derive"] }
@@ -126,6 +126,21 @@ Database drivers are Cargo features: `sqlite` (default), `postgres`, `mysql`,
 - **Sessions.** In memory or one JSON file each; versioned, so a stale save is merged or forked rather than lost.
 - **Output contracts.** `.output_type::<T>()`: the answer must deserialise into `T`, with retries.
 - **Streaming.** `agent.stream(task, opts)` yields tokens, tool calls and results, then `run_end`.
+
+## Not ported yet
+
+In the Python package of the same version, and not in this crate:
+
+- `ask_user` questions that outlive the process (`agent.answer`)
+- cowork: the todo list kept across turns, and `confirm_plan`
+- research follow-ups that keep the source ledger
+- `depth="auto"`, spend ceilings per depth, and the uncited-figure check
+- rate limits, budgets and circuit breakers shared across processes
+- the job queue and workers (`agent.submit`, `JobQueue`, `Worker`)
+- stored approvals inside sub-agents, handoffs, workflows and the orchestrator
+- schedules (cron, RRULE, one-time)
+- hosted tools, provider batches, and uploads for large attachments
+- the `openapi` section of a workflow file
 
 ## License
 

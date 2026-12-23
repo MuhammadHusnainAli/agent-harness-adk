@@ -662,7 +662,24 @@ class Governance:
                              rule="supply_chain", controls=["C13"])
 
         if decision.effect == "require_approval":
-            await self._settle_approval(decision, state, hook.agent, dict(args))
+            given = list(hook.data.get("approved_by") or [])
+            if given and self.mode != "monitor":
+                # Decided by people through the approval store, after the run
+                # stopped on it: held to the same quorum and the same rule
+                # against approving your own request as one decided here.
+                self._settle_given(decision, state, given)
+            elif (self.mode != "monitor" and self.oversight.approver is None
+                  and hook.data.get("pausable")):
+                # Nobody here to ask, and a run that can stop: it stops, and
+                # people decide in the approval store — however long it takes.
+                hook.pause(decision.reason or "governance requires approval",
+                           needs=decision.approvers, self_approval=False,
+                           rules=list(decision.rules))
+                self._record(decision, state, classes=found.classes, args=args,
+                             tags=tags)
+                return
+            else:
+                await self._settle_approval(decision, state, hook.agent, dict(args))
         self._record(decision, state, classes=found.classes, args=args, tags=tags)
         if self._enforce(decision):
             hook.block(decision.reason)
@@ -770,6 +787,20 @@ class Governance:
         else:
             decision.tighten("deny", "approval was not given", rule="oversight",
                              controls=["C8"])
+
+    def _settle_given(self, decision: Decision, state: RunState | None,
+                      given: list[str]) -> None:
+        """An approval given in the approval store: enough distinct people,
+        none of them the person the run is for, or it is a deny."""
+        requester = state.principal.get("user", "") if state else ""
+        people = {p for p in given if p and p != requester}
+        if len(people) >= decision.approvers:
+            decision.effect = "redact" if decision.redact else "log"
+            decision.reasons.append("approved by " + ", ".join(sorted(people)))
+        else:
+            decision.tighten("deny", f"approval needs {decision.approvers} distinct "
+                             f"people other than the requester; got {len(people)}",
+                             rule="oversight", controls=["C8"])
 
     async def _incident_once(self, state: RunState, kind: str, key: str, title: str,
                              **detail: Any) -> None:

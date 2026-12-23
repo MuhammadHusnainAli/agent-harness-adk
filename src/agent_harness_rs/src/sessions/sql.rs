@@ -6,9 +6,8 @@
 //! document beside them.
 //!
 //! A save is a single statement that only matches the version the session was
-//! loaded at. Each save also leaves its own mark on the row, and the save is
-//! confirmed by reading that mark back — which works the same on every driver,
-//! whatever it reports about rows affected.
+//! loaded at, and it went in if it changed a row. Each save also leaves its
+//! own mark on the row.
 #![cfg(any(feature = "sqlite", feature = "postgres", feature = "mysql"))]
 
 use std::sync::Arc;
@@ -145,14 +144,16 @@ impl DurableBackend for SqlSessionStore {
                 }
                 return Ok(false);
             }
+            Ok(true)
         } else {
             let assignments: Vec<String> = COLUMNS.iter().map(|c| format!("{c} = ?")).collect();
             let sql = format!("UPDATE {t} SET {} WHERE id = ? AND version = ?", assignments.join(", "));
             values.push((&session.id).into());
             values.push(SqlValue::Int(expect as i64));
-            db.execute(&db.q(&sql), values).await?;
+            // The row count is the answer. Reading our mark back is not: another
+            // process may have written on top of a save that did go in.
+            Ok(db.execute(&db.q(&sql), values).await? == 1)
         }
-        Ok(self.mark(&session.id).await?.as_deref() == Some(rev.as_str()))
     }
 
     async fn list_sessions(&self, filter: &ListFilter) -> Result<Vec<Session>> {
@@ -174,10 +175,67 @@ impl DurableBackend for SqlSessionStore {
 
     async fn remove(&self, session_id: &str) -> Result<()> {
         self.ensure().await?;
-        self.db.execute(&self.db.q(&format!("DELETE FROM {} WHERE id = ?", self.table)), vec![session_id.into()]).await
+        self.db.execute(&self.db.q(&format!("DELETE FROM {} WHERE id = ?", self.table)), vec![session_id.into()]).await.map(|_| ())
     }
 
     fn backend_name(&self) -> &'static str {
         "SQLSessionStore"
+    }
+}
+
+#[cfg(all(test, feature = "sqlite"))]
+mod tests {
+    use std::sync::atomic::AtomicBool;
+
+    use super::*;
+    use crate::memory::providers::sql::ParamStyle;
+    use crate::memory::providers::sqlite::SqliteDriver;
+
+    /// SQLite, with another process that writes right after our first update.
+    #[derive(Debug)]
+    struct Overtaken {
+        db: SqliteDriver,
+        done: AtomicBool,
+    }
+
+    #[async_trait]
+    impl SqlDriver for Overtaken {
+        fn name(&self) -> &'static str {
+            self.db.name()
+        }
+        fn paramstyle(&self) -> ParamStyle {
+            self.db.paramstyle()
+        }
+        async fn execute(&self, sql: &str, params: Vec<SqlValue>) -> Result<u64> {
+            let changed = self.db.execute(sql, params).await?;
+            if sql.starts_with("UPDATE") && !self.done.swap(true, Ordering::SeqCst) {
+                self.db.execute("UPDATE chats SET version = version + 1, rev = 'theirs'", vec![]).await?;
+            }
+            Ok(changed)
+        }
+        async fn fetch(&self, sql: &str, params: Vec<SqlValue>) -> Result<Vec<SqlRow>> {
+            self.db.fetch(sql, params).await
+        }
+        fn epoch(&self) -> u64 {
+            self.db.epoch()
+        }
+        async fn close(&self) {
+            self.db.close().await;
+        }
+        fn describe(&self) -> String {
+            self.db.describe()
+        }
+    }
+
+    #[tokio::test]
+    async fn a_save_written_over_at_once_still_went_in() {
+        let db = Arc::new(Overtaken { db: SqliteDriver::new(":memory:"), done: AtomicBool::new(false) });
+        let store = SqlSessionStore::new(db, "chats").unwrap();
+        let mut session = Session { version: 1, ..Default::default() };
+        assert!(store.write(&session, 0).await.unwrap());
+        assert!(!store.write(&session, 0).await.unwrap(), "already there");
+        session.version = 2;
+        assert!(store.write(&session, 1).await.unwrap(), "it went in, whoever came after");
+        assert!(!store.write(&session, 1).await.unwrap(), "a stale version");
     }
 }

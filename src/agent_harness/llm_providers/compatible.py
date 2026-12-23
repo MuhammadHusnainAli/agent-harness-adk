@@ -67,6 +67,10 @@ class OpenAICompatibleProvider(OpenAIProvider):
     a `base_url`, and a key only if the server asks for one.
     """
 
+    #: OpenAI's hosted tools live in its Responses API, which this server
+    #: does not offer here.
+    hosted_tools: ClassVar[frozenset[str]] = frozenset()
+
     name: ClassVar[str] = "openai-compatible"
     env_key: ClassVar[str] = "OPENAI_COMPATIBLE_API_KEY"
     default_model: ClassVar[str] = ""

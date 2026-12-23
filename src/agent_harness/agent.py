@@ -14,7 +14,8 @@ import asyncio
 import json
 import re
 import time
-from collections.abc import AsyncIterator, Callable, Iterable, Sequence
+from collections.abc import AsyncIterator, Awaitable, Callable, Iterable, Sequence
+from dataclasses import dataclass
 from typing import Any
 
 from pydantic import BaseModel, ValidationError
@@ -22,6 +23,7 @@ from pydantic import BaseModel, ValidationError
 from .attachments import prepare_attachments
 from .context import ContextAssembler, ContextCompactor, close_open_tool_calls
 from .errors import (
+    ApprovalError,
     AuthenticationError,
     BudgetExceeded,
     ConfigurationError,
@@ -47,7 +49,7 @@ from .llm_providers.base import CompletionRequest, Provider
 from .llm_providers.parameters import GENERATION_PARAMETERS, validate_parameters
 from .memory.manager import MemoryManager
 from .memory.trace import Trace
-from .modes import LEAD, Mode, Notebook, resolve_mode
+from .modes import LEAD, AskPending, Mode, Notebook, choose_depth, depth_budget, resolve_mode
 from .prompts import Prompt
 from .runtime.budget import Budget, BudgetGuard
 from .runtime.checkpoints import Checkpoint
@@ -64,21 +66,33 @@ from .types import (
     MediaBlock,
     Message,
     ModelResponse,
+    ProviderBlock,
     RunResult,
-    Source,
     StreamEvent,
     TextBlock,
-    Todo,
     ToolCall,
     ToolOutcome,
     ToolResultBlock,
     ToolUseBlock,
+    Usage,
     attach,
     new_id,
 )
 from .versioning import AgentVersion
 
 __all__ = ["Agent"]
+
+
+@dataclass
+class _ChildPending:
+    """What `delegate` or `spawn_agent` hands back when the sub-agent stopped to
+    wait for a person: its record, kept inside the lead's own."""
+
+    record: Any
+    spec: dict[str, Any] | None = None
+
+    def __str__(self) -> str:
+        return "Waiting for approval."
 
 MAX_RUNTIME_AGENTS = 100
 
@@ -349,6 +363,12 @@ class Agent:
         except ConfigurationError as exc:
             raise ConfigurationError(f"{name}: {exc}") from None
         profile = self.mode
+        #: What was said outright, so a mode that picks its depth per run
+        #: (`depth="auto"`) leaves it alone.
+        self._said = {"max_steps": max_steps is not None,
+                      "tier": tier is not None or model is not None}
+        self._budget_given = budget
+        budget = depth_budget(budget, profile)
         if max_steps is None:
             max_steps = profile.max_steps if profile else 20
         if workspace is None:
@@ -473,7 +493,16 @@ class Agent:
                 self.workspace.allow_shell = allow_shell
 
         # --- tools ------------------------------------------------------
-        self.tools = ToolRegistry(tools)
+        from .hosted import HostedTool, computer_executor
+
+        given = list(tools)
+        #: The provider's own tools (`agent_harness.hosted`), sent with every call.
+        self.hosted: list[HostedTool] = [t for t in given if isinstance(t, HostedTool)]
+        self.tools = ToolRegistry([t for t in given if not isinstance(t, HostedTool)])
+        for hosted_tool in self.hosted:
+            if hosted_tool.kind == "computer":
+                # The provider asks for the actions; they are carried out here.
+                self.tools.add(computer_executor(hosted_tool))
         if self.skills is not None:
             self.tools.extend(self.skills.tools())
         if self.memory is not None:
@@ -481,7 +510,14 @@ class Agent:
         if self.workspace is not None:
             self.tools.extend(self.workspace.tools())
         if profile is not None:
-            self.tools.extend(profile.tools(self.workspace))
+            if (profile.confirm_plan and profile.ask is None
+                    and self.harness.approvals is None):
+                raise ConfigurationError(
+                    f"{name}: confirm_plan needs someone to confirm the plan — give "
+                    "the mode an `ask` handler, or the harness approvals=True so "
+                    "the plan can wait for a person")
+            self.tools.extend(profile.tools(
+                self.workspace, durable=self.harness.approvals is not None))
         #: The conversation a chat or cowork agent carries from one run to the next.
         self._thread: Session | None = None
         #: Set by `resume()`: follow that conversation, whatever the mode.
@@ -651,6 +687,88 @@ class Agent:
         """`resume_approval`, as a stream of events."""
         return self._resumed(approval, token_stream=True, **kwargs)
 
+    async def submit(self, task: str, *, session_id: str | None = None,
+                     **kwargs: Any) -> Any:
+        """Queue this run for a worker instead of running it here.
+
+            job = await agent.submit("Reconcile March.")
+            done = await agent.harness.jobs.wait(job.id)
+
+        The run belongs to the queue, not to this process: a `Worker` that has
+        this agent takes it, and if that worker dies another carries the run
+        on from its last step. It runs for whoever this agent's trace names.
+        Options: `delay`, `max_attempts`, `metadata`.
+        """
+        queue = self.harness.jobs
+        if queue is None:
+            raise ConfigurationError(
+                f"{self.name}: this harness has no job queue — pass jobs=True (or a "
+                "store or URL) to the Harness")
+        return await queue.submit(
+            self.name, task, session_id=session_id,
+            user_id=self.trace.user_id if self.trace is not None else None,
+            tenant_id=self.trace.tenant_id if self.trace is not None else None,
+            **kwargs)
+
+    async def batch(self, tasks: Any, *, model: str | None = None) -> Any:
+        """Send many one-turn tasks through the provider's batch API — about
+        half the price, answered within its window rather than now. Returns a
+        `BatchJob`: `wait()`, then `results()`.
+
+            job = await summariser.batch({"q3": "Summarise Q3.", "q4": "..."})
+            await job.wait()
+            results = await job.results()       # {"q3": RunResult, "q4": RunResult}
+
+        No tools are run in a batch. Input guardrails and the `model_egress`
+        hook (governance, residency) apply to every task.
+        """
+        from .batch import submit_batch
+
+        return await submit_batch(self, tasks, model=model)
+
+    async def schedule(self, task: str, **when: Any) -> Any:
+        """Run this agent on a timetable — `cron=`, `rrule=` or `at=` — for
+        whoever its trace names. Queued as a job each time it is due; workers
+        run it. Options: everything `harness.schedules.add` takes.
+
+            await reporter.schedule("Write the daily summary.",
+                                    cron="0 9 * * 1-5", timezone="Europe/London")
+        """
+        return await self.harness.schedules.add(
+            self.name, task,
+            user_id=self.trace.user_id if self.trace is not None else None,
+            tenant_id=self.trace.tenant_id if self.trace is not None else None,
+            **when)
+
+    async def answer(self, approval: Any, text: str, *, by: str | None = None,
+                     call: str | None = None, **kwargs: Any) -> RunResult:
+        """Answer the question a run stopped on, and carry the run on.
+
+            result = await agent.run("Write up the quarter.")
+            result.approval.questions[0].question    # "PDF or Word?"
+            ...                                      # later, any process
+            result = await agent.answer(result.approval.id, "Word")
+
+        The answer must be one of the options the agent offered — its text or
+        its number — unless it allowed another. `by` defaults to the person
+        the run is for. Raises `ApprovalError` as `resume_approval` does.
+        """
+        desk = self.harness.approvals
+        if desk is None:
+            raise ConfigurationError(
+                f"{self.name}: this harness keeps no approvals — pass approvals=True "
+                "(or a store) to the Harness that the run was paused on")
+        approval_id = getattr(approval, "id", approval)
+        user = self.trace.user_id if self.trace is not None else None
+        tenant = self.trace.tenant_id if self.trace is not None else None
+        record = await desk.get(approval_id)
+        if not record.owned_by(user, tenant) or record.agent != self.name:
+            # Held to the same rule as resuming, before anything is written.
+            raise ApprovalError(f"no approval {approval_id!r}")
+        await desk.answer(approval_id, text, by=by or user or record.user_id or "user",
+                          call=call)
+        return await self.resume_approval(approval_id, **kwargs)
+
     async def _resumed(self, approval: Any, *, token_stream: bool,
                        **kwargs: Any) -> AsyncIterator[StreamEvent]:
         desk = self.harness.approvals
@@ -660,8 +778,25 @@ class Agent:
                 "(or a store) to the Harness that the run was paused on")
         user = self.trace.user_id if self.trace is not None else None
         tenant = self.trace.tenant_id if self.trace is not None else None
-        record = await desk.claim(getattr(approval, "id", approval), by=self.name,
+        approval_id = getattr(approval, "id", approval)
+        held = await desk.store.load(approval_id)
+        kind = (held.origin.get("kind") if held is not None else None) or "agent"
+        if kind != "agent":
+            raise ApprovalError(
+                f"approval {approval_id} is a {kind}'s — resume it with "
+                f"{'Workflow' if kind == 'workflow' else 'Orchestrator'}.resume_approval")
+        # Handed on before it stopped: the agent that had the conversation then
+        # is the one that carries it on, reached from the one first asked.
+        holder: Agent | None = self
+        if held is not None and held.agent != self.name:
+            holder = self.handoff_agent(held.agent)
+            if holder is None and held.origin.get("entry") == self.name:
+                raise ApprovalError(
+                    f"approval {approval_id} stopped in {held.agent!r}, which "
+                    f"{self.name} can no longer hand the conversation to")
+        record = await desk.claim(approval_id, by=self.name,
                                   user_id=user, tenant_id=tenant, agent=self.name)
+        holder = holder or self
         final: RunResult | None = None
         try:
             session: Session | None = None
@@ -671,20 +806,19 @@ class Agent:
                         await self.harness.sessions.load(record.session_id))
                 except ConfigurationError:
                     session = None          # gone, or never kept: the record is enough
-            notebook = None
-            if record.notebook:
-                held = record.notebook
-                notebook = Notebook(
-                    sources=[Source(**s) for s in held.get("sources") or []],
-                    evidence=list(held.get("evidence") or []),
-                    ledger=bool(held.get("ledger")), tracking=bool(held.get("tracking")))
-                notebook.todos = [Todo(**t) for t in held.get("todos") or []]
-                notebook.questions = int(held.get("questions") or 0)
+            notebook = Notebook.load(record.notebook) if record.notebook else None
             history = [m.model_copy(deep=True) for m in record.messages]
-            async for event in self._drive(
-                    record.task, token_stream=token_stream, session=session,
-                    messages=history, run_id=record.run_id, notebook=notebook,
-                    _resume=record, **kwargs):
+            # Through the handoff loop when there is one, so the agent carrying
+            # on may hand the conversation on again.
+            drive = (self._converse(record.task, token_stream=token_stream,
+                                    _start=holder, session=session, messages=history,
+                                    run_id=record.run_id, notebook=notebook,
+                                    _resume=record, **kwargs)
+                     if self._handoffs or holder is not self else
+                     self._drive(record.task, token_stream=token_stream, session=session,
+                                 messages=history, run_id=record.run_id,
+                                 notebook=notebook, _resume=record, **kwargs))
+            async for event in drive:
                 if event.type == "run_end":
                     final = event.data.get("result")
                 yield event
@@ -707,17 +841,13 @@ class Agent:
         """The record of a run stopped at this step, for a person to answer."""
         from .runtime.approvals import Approval, ApprovalCall
 
-        kept = None
-        if notebook is not None:
-            kept = {"todos": [t.model_dump(mode="json") for t in notebook.todos],
-                    "sources": [s.model_dump(mode="json") for s in notebook.sources],
-                    "evidence": list(notebook._evidence), "ledger": notebook.ledger,
-                    "tracking": notebook.tracking, "questions": notebook.questions}
-        return Approval(
+        kept = notebook.dump() if notebook is not None else None
+        record = Approval(
             run_id=run_id, agent=self.name, user_id=session.user_id,
             tenant_id=session.tenant_id, task=task, model=model or "", step=step,
             calls=[ApprovalCall(id=o.call_id, tool=o.name, args=o.pending["args"],
-                                reason=o.pending["reason"])
+                                reason=o.pending["reason"],
+                                **o.pending.get("call", {}))
                    for o in outcomes if o.pending],
             done=[{"id": o.call_id, "name": o.name, "content": o.content,
                    "is_error": o.is_error,
@@ -725,6 +855,10 @@ class Agent:
                              if getattr(m, "type", "") == "image"]}
                   for o in outcomes if not o.pending],
             messages=[m.model_copy(deep=True) for m in history], notebook=kept)
+        if record.questions and self.mode is not None and self.mode.ask_timeout:
+            # Unanswered by then, the agent goes on with the default answer.
+            record.expires = record.created + self.mode.ask_timeout
+        return record
 
     async def _rejoin(self, session: Session, sandbox_id: str | None) -> str:
         """Put this agent back in the sandbox its conversation was using.
@@ -1031,6 +1165,7 @@ class Agent:
         return self._converse(task, token_stream=True, **kwargs)
 
     async def _converse(self, task: str | Message, *, token_stream: bool = False,
+                        _start: Agent | None = None,
                         **kwargs: Any) -> AsyncIterator[StreamEvent]:
         """One run, as the caller sees it — however many agents it takes.
 
@@ -1057,7 +1192,10 @@ class Agent:
                   if key in kwargs}
 
         agent, call = self, dict(kwargs)
-        if messages is None and (threaded or session is not None):
+        if _start is not None:
+            # Picked back up where it stopped, by the agent that had it then.
+            agent, relay.keeper, relay.session = _start, _start.name, session
+        elif messages is None and (threaded or session is not None):
             # A conversation being continued: who was it left with?
             held = await self._session(session, threaded=threaded)
             if session is not None:
@@ -1149,6 +1287,8 @@ class Agent:
         attachments: Iterable[Any] = (),
         _relay: Relay | None = None,
         _resume: Any = None,
+        _durable: Callable[..., Awaitable[None]] | None = None,
+        _nested: bool = False,
     ) -> AsyncIterator[StreamEvent]:
         harness = self.harness
         relay = _relay
@@ -1159,11 +1299,31 @@ class Agent:
         # only the history to carry on from.
         takeover = relay is not None and relay.takeover
         run_id = run_id or new_id("run")
-        guard = guard or (BudgetGuard(self.budget, parent=harness.guard)
-                          if self.budget else harness.guard)
+        # The way of working for this run. A mode that chooses its depth per
+        # task chooses it now, and the run takes that depth's steps, model,
+        # spend and instructions — where the agent did not say otherwise.
+        profile = self.mode
+        choosing = profile is not None and profile.auto
+        depth_reason, chose_usage = "", None
+        if choosing:
+            if resuming and getattr(_resume, "depth", ""):
+                level, depth_reason = _resume.depth, "kept from before the pause"
+            else:
+                asked = task.text if isinstance(task, Message) else str(task)
+                level, depth_reason, chose_usage = await self._pick_depth(asked, run_id)
+            profile = profile.at(level)
+        run_budget = (depth_budget(self._budget_given, profile) if choosing
+                      else self.budget)
+        guard = guard or (BudgetGuard(run_budget, parent=harness.guard)
+                          if run_budget else harness.guard)
         memory = memory if memory is not None else self.memory
-        steps_allowed = max_steps or self.max_steps
-        model = model or self.model
+        steps_allowed = max_steps or (
+            profile.max_steps if choosing and not self._said["max_steps"]
+            else self.max_steps)
+        model = model or (
+            harness.router.pick(tier=profile.tier)[0]
+            if (choosing and not self._said["tier"] and profile.tier
+                and not self._fixed_provider()) else self.model)
         # Handed a history, this is a one-off (a sub-agent's task, a replay) and
         # has no business reading or moving the agent's own conversation.
         threaded = (self.conversational or self._following) and messages is None
@@ -1176,10 +1336,10 @@ class Agent:
         if relay is not None:
             relay.attach(session_obj)
         # A run can stop and wait for a person only where it can be picked up
-        # again: at the top of a conversation, not inside a sub-agent's task or
-        # a chain of handoffs.
-        pausable = (harness.approvals is not None and relay is None
-                    and (not one_off or resuming))
+        # again: a conversation, or — `_nested` — a task run for something that
+        # can itself be stopped and picked up: a lead, a workflow, a job.
+        pausable = (harness.approvals is not None
+                    and (not one_off or resuming or _nested))
         paused: Any = None
         if resuming and self.budget:
             # What it spent before it stopped still counts against its ceiling.
@@ -1192,11 +1352,35 @@ class Agent:
         attached = [*task_message.media, *attachments]
 
         result = RunResult(agent=self.name, run_id=run_id, session_id=session_obj.id)
-        profile = self.mode
+        if chose_usage is not None:
+            result.usage += chose_usage          # what choosing the depth cost
         if profile is not None:
             result.mode, result.depth = profile.name, profile.depth
+            result.depth_reason = depth_reason
             if notebook is None and profile.keeps_notebook:
                 carried = relay.notebook if takeover else None
+                held = session_obj.metadata.get("notebook")
+                if (carried is None and isinstance(held, dict) and messages is None
+                        and (threaded or session is not None)):
+                    # The next turn of a conversation: the list and the ledger
+                    # it ended the last turn with. Questions are counted per run.
+                    carried = Notebook.load(held)
+                    carried.questions = 0
+                    carried.plan_confirmed = False      # a new task, a new plan
+                    carried.tracking = profile.sources and profile.verify_sources
+                    if carried.tracking:
+                        # What earlier turns read is in the conversation, not in
+                        # the notebook kept with it: read back in, so a source
+                        # read then can still be recorded now.
+                        own = {t.name for t in self.tools if "mode" in t.tags}
+                        for message in session_obj.messages:
+                            for block in message.content:
+                                if isinstance(block, ToolResultBlock) and not block.is_error:
+                                    carried.saw(str(block.content))
+                                elif (isinstance(block, ToolUseBlock)
+                                      and block.name not in own):
+                                    carried.saw(json.dumps(block.input, default=str,
+                                                           ensure_ascii=False))
                 if carried is not None and bool(carried.ledger) == bool(profile.sources):
                     # Taking the conversation over is taking the work over: the
                     # same todo list, the same numbered sources.
@@ -1243,7 +1427,8 @@ class Agent:
                     result.session_id = session_obj.id
                     result.warnings.append(
                         f"session {moved} moved on while this run waited for "
-                        f"approval; the run is kept as {session_obj.id}")
+                        f"{getattr(_resume, 'waited_for', 'approval')}; the run is "
+                        f"kept as {session_obj.id}")
             if relay is not None:
                 # Every agent in a chain adds to the one record the first found.
                 if takeover:
@@ -1351,7 +1536,18 @@ class Agent:
                     await self.hooks.emit("step_start", agent=self.name,
                                              run_id=run_id, step=step)
 
-                    finishing = resuming and step == first_step
+                    # An approval stops mid-step, with the tools chosen; a queued
+                    # run may also be picked up at the start of one.
+                    finishing = (resuming and step == first_step
+                                 and getattr(_resume, "finish", True))
+                    if _durable is not None and not finishing:
+                        # Everything up to this step is kept, so a worker that
+                        # takes the run over starts here and repeats nothing.
+                        await _durable(stage="ready", step=step, history=history,
+                                       usage=(_resume.usage + result.usage
+                                              if resuming else result.usage),
+                                       notebook=notebook, session=session_obj,
+                                       depth=result.depth if choosing else "")
                     if finishing:
                         # The step that was waiting: the model already asked for
                         # these tools, so it is not asked again.
@@ -1369,6 +1565,8 @@ class Agent:
                         system = await self.assembler.build(
                             query=task_text, tool_names=self.tools.names,
                             output_contract=contract,
+                            mode=(profile.prompt(self.tools.names) if choosing
+                                  else None),
                         )
                         tool_choice = self.tool_choice
                         # A mode's last step is for handing over, not for one more
@@ -1383,6 +1581,7 @@ class Agent:
                             messages=history,
                             system=system,
                             tools=self.tools.schemas(),
+                            hosted=list(self.hosted),
                             tool_choice=tool_choice,
                             max_tokens=self.max_tokens,
                             temperature=self.temperature,
@@ -1432,6 +1631,11 @@ class Agent:
                         history.append(response.message)
                         if memory is not None:
                             memory.session.add_message(response.message)
+                        if notebook is not None and notebook.tracking:
+                            # What the provider's own search read counts as read.
+                            for block in response.message.content:
+                                if isinstance(block, ProviderBlock) and block.text:
+                                    notebook.saw(block.text)
 
                         if harness.checkpoints.should_save(step):
                             await harness.checkpoints.save(Checkpoint(
@@ -1441,6 +1645,15 @@ class Agent:
                             ))
 
                         calls = response.tool_uses
+                        if _durable is not None and calls:
+                            # The model's choice is kept before the tools run:
+                            # taken over now, only these tools run again.
+                            await _durable(stage="decided", step=step,
+                                           history=history,
+                                           usage=(_resume.usage + result.usage
+                                                  if resuming else result.usage),
+                                           notebook=notebook, session=session_obj,
+                                           depth=result.depth if choosing else "")
                     if calls:
                         outcomes = await self._execute_tools(
                             calls, run_id=run_id, step=step, guard=guard,
@@ -1457,6 +1670,7 @@ class Agent:
                                 calls, outcomes, history=history, run_id=run_id,
                                 step=step, task=task_text, model=model,
                                 session=session_obj, notebook=notebook)
+                            paused.depth = result.depth if choosing else ""
                             result.stop_reason = "approval"
                             yield StreamEvent(type="step_end", agent=self.name, step=step)
                             break
@@ -1500,6 +1714,12 @@ class Agent:
                             # checks — is asked of it.
                             result.stop_reason = "handoff"
                             break
+                        continue
+
+                    if response.stop_reason == "pause_turn":
+                        # The provider paused a long search or code run of its
+                        # own. The turn goes back as it is, and it carries on.
+                        yield StreamEvent(type="step_end", agent=self.name, step=step)
                         continue
 
                     # No tool calls — this is the answer.
@@ -1576,7 +1796,10 @@ class Agent:
 
                 if result.stop_reason == "approval":
                     result.output = self.content_guardrails.check(
-                        last_text or f"Waiting for approval: {paused.describe()}.",
+                        last_text or (
+                            f"Waiting for an answer: {paused.describe()}."
+                            if all(c.kind == "question" for c in paused.calls)
+                            else f"Waiting for approval: {paused.describe()}."),
                         where="output", label=self.name)
                 elif result.stop_reason != "handoff":
                     if profile is not None and self.output_type is None:
@@ -1682,6 +1905,9 @@ class Agent:
                 session_obj.artifacts = mine
             if result.artifacts:
                 harness.deliverables.extend(result.artifacts, run_id=run_id)
+            if notebook is not None and not one_off:
+                # Kept with the conversation, so its next turn picks the list up.
+                session_obj.metadata["notebook"] = notebook.dump(evidence=False)
             if (relay.persist if relay is not None else self.persist_session) \
                     and not one_off:
                 session_obj = await self._save_session(
@@ -1701,7 +1927,15 @@ class Agent:
                 if self._log is not None and self._log.id == session_obj.id:
                     self._log = session_obj
 
-            if paused is not None and result.stop_reason == "approval":
+            if paused is not None and result.stop_reason == "approval" and _nested:
+                # Handed up, not stored: whoever ran this keeps it inside its
+                # own record, and resumes it from there.
+                paused.usage = result.usage
+                result.approval = paused
+            elif paused is not None and result.stop_reason == "approval":
+                if relay is not None:
+                    # Resumable from the agent the conversation was first given to.
+                    paused.origin = {"kind": "agent", "entry": relay.entry}
                 # Stored after the session, so the record knows which version of
                 # the conversation it belongs to.
                 stored = self.persist_session and not one_off
@@ -1751,8 +1985,8 @@ class Agent:
         refused: list[str] = []
         for attempt, model in enumerate(chain):
             request.model = model
-            provider = (self.provider if model == self.model
-                        else self._provider_for(model))
+            provider = harness.adopt(self.provider if model == self.model
+                                     else self._provider_for(model))
             last = attempt == len(chain) - 1
             # Fired per backend actually tried, so a handler sees where the data
             # is really going. A refusal moves on down the chain.
@@ -1770,9 +2004,16 @@ class Agent:
                         + "; ".join(refused), tool=model, reason=egress.reason)
                 continue
             sent = egress.replacement if egress.replaced else request
+            # Shared by every replica: a hold on the budget before the call, and
+            # what it really cost after it.
+            ledger = harness.ledger
+            ticket = await ledger.admit() if ledger is not None else None
+            cost: Usage | None = None
             try:
                 async for event in self._one_call(sent, provider, step,
                                                   token_stream):
+                    if event.type == "step_end" and "response" in event.data:
+                        cost = event.data["response"].usage
                     yield event
                 return
             except (ProviderError, OSError) as exc:
@@ -1784,6 +2025,52 @@ class Agent:
                 harness.audit.record(self.name, "model_fallback", target=model,
                                      decision="retry", to=chain[attempt + 1],
                                      reason=str(exc)[:200])
+            finally:
+                if ticket is not None:
+                    await asyncio.shield(ledger.settle(ticket, cost))
+
+    async def _pick_depth(self, task: str, run_id: str) -> tuple[str, str, Usage | None]:
+        """The depth for this task: by rule where the rules can tell, else one
+        short call to the cheapest model, else balanced. Returns the depth,
+        why, and what the call cost."""
+        level, why = choose_depth(task)
+        if level is not None:
+            return level, why, None
+        if not (self.mode is not None and self.mode.auto_ask):
+            return "balanced", f"{why}; balanced by default", None
+        from .llm_providers.base import CompletionRequest
+
+        question = (
+            "How much work does this task need? Answer with one word: fast (a "
+            "quick answer or a small change), balanced (some reading or a few "
+            "steps), or deep (thorough research or a long piece of work).\n\n"
+            f"Task: {task[:2000]}")
+        request = CompletionRequest(
+            model=(self.model if self._fixed_provider()
+                   else self.harness.router.pick(tier="fast")[0]),
+            messages=[Message.user(question)], max_tokens=5)
+        try:
+            response = None
+            async for event in self._model_events(request, 0, False, run_id=run_id):
+                if event.type == "step_end" and "response" in event.data:
+                    response = event.data["response"]
+        except (ProviderError, OSError, PermissionDenied) as exc:
+            return "balanced", f"{why}; the model could not be asked ({type(exc).__name__})", None
+        if response is None:  # pragma: no cover - the call always ends with one
+            return "balanced", f"{why}; no answer", None
+        self.harness.guard.record(response.usage, agent=self.name, task="choose depth")
+        said = response.text.strip().casefold()
+        for level in ("fast", "balanced", "deep"):
+            if level in said:
+                return level, f"{why}; the model said {level}", response.usage
+        return "balanced", f"{why}; the model's answer was unclear", response.usage
+
+    def _fixed_provider(self) -> bool:
+        """Is this agent bound to one backend object — its own, or the
+        harness's? Then a model chosen by tier may not be one it can serve,
+        and the agent keeps its own model."""
+        return isinstance(self._provider, Provider) or (
+            self._provider is None and isinstance(self.harness.provider, Provider))
 
     def _provider_for(self, model: str) -> Any:
         """The provider for a fallback model, cached per agent."""
@@ -1831,7 +2118,7 @@ class Agent:
 
             harness.health.record(request.model,
                                   (time.perf_counter() - started) * 1000, kind="model")
-            harness.rate.record(response.usage)
+            await harness.rate.arecord(response.usage)
             span.set(tokens=response.usage.total_tokens,
                      cost_usd=response.usage.cost_usd,
                      stop_reason=response.stop_reason)
@@ -1882,6 +2169,42 @@ class Agent:
                     media=[ImageBlock(**m) for m in held.get("media") or []
                            if isinstance(m, dict) and m.get("type") == "image"])
             verdict = decided.get(call.id)
+            if verdict is not None and verdict.kind == "agent":
+                # A sub-agent below was stopped. It is carried on from its own
+                # record — not started again — and may stop again.
+                return await self._continue_child(call, verdict, ctx)
+            entry = self.tools.get(call.name) if call.name in self.tools else None
+            answered = getattr(entry, "answered", None)
+            if (verdict is not None and verdict.kind == "question"
+                    and answered is not None and notebook is not None):
+                # A question a tool asked for itself — the plan put to the person.
+                said = (verdict.answer if verdict.status == "approved"
+                        else (verdict.note or "No") if verdict.status == "denied"
+                        else verdict.default)
+                self.harness.audit.record(self.name, "question", target=call.name,
+                                          decision=verdict.status, run_id=run_id,
+                                          approval=approval.id, by=verdict.by)
+                return ToolOutcome(call_id=call.id, name=call.name,
+                                   content=answered(said, notebook))
+            if verdict is not None and verdict.kind == "question":
+                # Asked before the pause, answered (or not) since. Not asked again.
+                if verdict.status == "approved":
+                    content = verdict.answer
+                elif verdict.status == "denied":
+                    content = (f"{verdict.by} chose not to answer"
+                               + (f": {verdict.note}" if verdict.note else "")
+                               + ". Make the reasonable assumption and say what "
+                               "you assumed.")
+                elif verdict.default:
+                    content = ("No answer came in time. Go ahead with the default: "
+                               f"{verdict.default}")
+                else:
+                    content = ("(no answer) — make the reasonable assumption and "
+                               "say what you assumed.")
+                self.harness.audit.record(self.name, "question", target=call.name,
+                                          decision=verdict.status, run_id=run_id,
+                                          approval=approval.id, by=verdict.by)
+                return ToolOutcome(call_id=call.id, name=call.name, content=content)
             if verdict is not None and verdict.status != "approved":
                 why = (f"declined by {verdict.by}"
                        + (f": {verdict.note}" if verdict.note else "")
@@ -1933,6 +2256,16 @@ class Agent:
                 return ToolOutcome(call_id=call.id, name=call.name, content=str(exc),
                                    is_error=True)
 
+            held = self.mode.holds(entry, ctx.state.get("notebook")) if self.mode else ""
+            if held:
+                # confirm_plan: nothing is done before the person says yes.
+                span.status = "error"
+                harness.audit.record(self.name, "tool_call", target=call.name,
+                                     decision="deny", run_id=run_id,
+                                     reason="plan not yet approved")
+                return ToolOutcome(call_id=call.id, name=call.name, content=held,
+                                   is_error=True)
+
             if self.guardrails is not None:
                 permitted, reason = self.guardrails.tool_allowed(call.name)
                 if not permitted:
@@ -1944,20 +2277,33 @@ class Agent:
                                        is_error=True)
 
             args = dict(call.input)
+            record = ctx.state.get("approval")
+            grant = next((c for c in record.calls
+                          if c.id == call.id and c.status == "approved"), None
+                         ) if record is not None else None
+            pausable = bool(ctx.state.get("pausable")) and grant is None
             hook = await self.hooks.emit("pre_tool", agent=self.name, run_id=run_id,
                                             step=step, tool=call.name, args=args,
                                             tags=sorted(entry.tags),
-                                            permission=entry.permission)
+                                            permission=entry.permission,
+                                            pausable=pausable,
+                                            approved_by=(grant.approved_by or [grant.by]
+                                                         if grant else []))
             if hook.blocked:
                 return ToolOutcome(call_id=call.id, name=call.name,
                                    content=f"Blocked: {hook.reason}", is_error=True)
             if hook.replaced and isinstance(hook.replacement, dict):
                 args = hook.replacement
-
-            record = ctx.state.get("approval")
-            grant = next((c for c in record.calls
-                          if c.id == call.id and c.status == "approved"), None
-                         ) if record is not None else None
+            if hook.paused and pausable:
+                # A rule — governance's `require_approval` — wants people to
+                # decide this call, and nobody here can. The run stops on it.
+                harness.audit.record(self.name, "tool_call", target=call.name,
+                                     decision="pending", run_id=run_id, args=args,
+                                     reason=hook.reason)
+                return ToolOutcome(
+                    call_id=call.id, name=call.name, content="Waiting for approval.",
+                    pending={"reason": hook.reason or "needs approval", "args": args,
+                             "call": dict(hook.pause_call)})
             if grant is not None and _canonical(grant.args) != _canonical(args):
                 # Approved for one thing, about to do another. It does neither.
                 span.status = "error"
@@ -2008,6 +2354,22 @@ class Agent:
             guard.tool_call()
             started = time.perf_counter()
             outcome = await entry.run(call.id, args, ctx)
+            if isinstance(outcome.value, _ChildPending):
+                return self._child_pending(call, outcome.value, args)
+            if isinstance(outcome.value, AskPending):
+                # A question nobody here can answer: the run stops on it.
+                asked = outcome.value
+                harness.audit.record(self.name, "question", target=call.name,
+                                     decision="pending", run_id=run_id,
+                                     question=asked.question[:200])
+                return ToolOutcome(
+                    call_id=call.id, name=call.name, content="Waiting for an answer.",
+                    pending={"reason": "a question for the person", "args": args,
+                             "call": {"kind": "question",
+                                          "question": asked.question,
+                                          "options": list(asked.options),
+                                          "allow_other": asked.allow_other,
+                                          "default": asked.default}})
             harness.health.record(call.name, (time.perf_counter() - started) * 1000,
                                   kind="tool", ok=not outcome.is_error,
                                   error=outcome.content if outcome.is_error else "")
@@ -2040,7 +2402,8 @@ class Agent:
     async def call_tool(self, name: str, args: dict[str, Any] | None = None, *,
                         run_id: str = "", step: int = 0,
                         guard: BudgetGuard | None = None,
-                        result: RunResult | None = None) -> ToolOutcome:
+                        result: RunResult | None = None, call_id: str | None = None,
+                        pausable: bool = False, approval: Any = None) -> ToolOutcome:
         """Run one of this agent's tools under all of its rails, outside a run.
 
         For when something other than this agent's own loop decides which tool
@@ -2048,14 +2411,21 @@ class Agent:
         passes the guardrails, the hooks, the permission gate, the audit trail
         and the budget, exactly as it would have inside a run. Never raises: a
         refusal or a failure comes back as an outcome with `is_error` set.
+
+        `pausable`: a call that needs a person and has nobody here comes back
+        with `pending` set instead of refused, for the caller to stop on.
+        `approval` (with `call_id`) is the decided record it runs under then.
         """
         guard = guard or self.harness.guard
-        call = ToolUseBlock(name=name, input=dict(args or {}))
+        call = ToolUseBlock(name=name, input=dict(args or {}),
+                            **({"id": call_id} if call_id else {}))
         ctx = ToolContext(
             agent=self.name, run_id=run_id, step=step, workspace=self.workspace,
             memory=self.memory, harness=self.harness,
             state={"result": result or RunResult(agent=self.name, run_id=run_id),
-                   "guard": guard, "subagent_memory": None, "notebook": None})
+                   "guard": guard, "subagent_memory": None, "notebook": None,
+                   "pausable": pausable and self.harness.approvals is not None,
+                   "approval": approval})
         try:
             return await self._run_tool(call, ctx=ctx, guard=guard, run_id=run_id,
                                         step=step)
@@ -2214,7 +2584,10 @@ class Agent:
         child = build_agent(spec, parent=self)
         self._subagents[child.name] = child
         self.tools.add(self._delegate_tool())   # it can be re-used by name now
-        return await self._run_child(child, task, "", ctx)
+        # The spec goes with it, so a process that picks a stopped run up can
+        # build the same specialist again rather than ask for a new one.
+        return await self._run_child(child, task, "", ctx,
+                                     spec=spec.model_dump(mode="json"))
 
     def _subagent_catalogue(self) -> str:
         return "; ".join(f"{n}: {a.description}" for n, a in self._subagents.items())
@@ -2240,11 +2613,14 @@ class Agent:
         return await self._run_child(child, task, context, ctx)
 
     async def _run_child(self, child: Agent, task: str, context: str = "",
-                         ctx: ToolContext | None = None) -> str:
+                         ctx: ToolContext | None = None, *, resume: Any = None,
+                         spec: dict[str, Any] | None = None) -> Any:
         """Run one sub-agent under this agent's budget and hand back its result.
 
         Shared by `delegate` (reuse) and `spawn_agent` (build one), so both go
-        through the same budget, tracing, memory and hand-back path.
+        through the same budget, tracing, memory and hand-back path. Where this
+        run can stop for a person, so can the sub-agent's: it hands back a
+        `_ChildPending` instead of a result. `resume` carries on one that was.
         """
         parent_result: RunResult | None = (ctx.state.get("result") if ctx else None)
         guard: BudgetGuard = (ctx.state.get("guard") if ctx else None) or self.harness.guard
@@ -2273,13 +2649,24 @@ class Agent:
                       "`record_source` and cite it by the number that returns — "
                       "[n] after the claim it supports.")
 
+        nested = bool(ctx is not None and ctx.state.get("pausable"))
+        again: dict[str, Any] = {}
+        if resume is not None:
+            # Where it stopped: its conversation, its notebook, its step.
+            brief = resume.task
+            again = {"messages": [m.model_copy(deep=True) for m in resume.messages],
+                     "run_id": resume.run_id, "_resume": resume}
+            if resume.notebook:
+                shared = Notebook.load(resume.notebook)
         with self.harness.tracer.span(f"subagent:{child.name}", kind="subagent") as span:
             child_result = await child.run(
                 brief,
-                messages=[],  # every sub-agent starts clean
+                **({"messages": []} if resume is None else {}),  # every sub-agent starts clean
                 guard=guard.child(child.budget),
                 subagent_memory=sub_memory,
                 notebook=shared,
+                _nested=nested,
+                **again,
             )
             span.set(cost_usd=child_result.cost_usd, steps=child_result.steps,
                      error=child_result.error)
@@ -2292,6 +2679,9 @@ class Agent:
                                                  child_result.usage.total_tokens)
         await self.hooks.emit("subagent_end", agent=child.name, result=child_result)
 
+        if (nested and child_result.stop_reason == "approval"
+                and child_result.approval is not None):
+            return _ChildPending(child_result.approval, spec)
         if child_result.error:
             return f"[{child.name} failed] {child_result.error}"
         handback = child_result.output
@@ -2299,6 +2689,43 @@ class Agent:
             names = ", ".join(a.name for a in child_result.artifacts)
             handback += f"\n\nArtefacts produced: {names}"
         return handback
+
+    def _child_pending(self, call: ToolUseBlock, waiting: _ChildPending,
+                       args: dict[str, Any]) -> ToolOutcome:
+        """The call that ran a sub-agent, as one waiting on that sub-agent's
+        approval — so this run stops too, with the sub-agent's record inside."""
+        below = waiting.record
+        self.harness.audit.record(self.name, "tool_call", target=call.name,
+                                  decision="pending", reason="a sub-agent is waiting",
+                                  sub_agent=below.agent)
+        return ToolOutcome(
+            call_id=call.id, name=call.name, content="Waiting for approval.",
+            pending={"reason": f"{below.agent} is waiting: {below.describe()}",
+                     "args": args,
+                     "call": {"kind": "agent", "child": below, "spec": waiting.spec}})
+
+    async def _continue_child(self, call: ToolUseBlock, verdict: Any,
+                              ctx: ToolContext) -> ToolOutcome:
+        """Carry on a sub-agent that stopped for a person, from its record."""
+        below = verdict.child
+        child = self._subagents.get(below.agent)
+        if child is None and verdict.spec:
+            # Written at run time, in a process that is gone: built again from
+            # the same spec, so it is the same specialist that carries on.
+            from .subagents import SubAgentSpec, build_agent
+
+            child = build_agent(SubAgentSpec(**verdict.spec), parent=self)
+            self._subagents[child.name] = child
+        if child is None:
+            return ToolOutcome(
+                call_id=call.id, name=call.name, is_error=True,
+                content=f"[{below.agent} cannot carry on] there is no sub-agent of "
+                        "that name here any more")
+        value = await self._run_child(child, below.task, "", ctx, resume=below,
+                                      spec=verdict.spec)
+        if isinstance(value, _ChildPending):
+            return self._child_pending(call, value, dict(call.input))
+        return ToolOutcome(call_id=call.id, name=call.name, content=str(value))
 
     # ------------------------------------------------------------------
     # handoff
@@ -2581,7 +3008,9 @@ class Agent:
         spent = (f"{exc.spent:,.0f}" if exc.spent >= 1 else f"{exc.spent}")
         limit = (f"{exc.limit:,.0f}" if exc.limit >= 1 else f"{exc.limit}")
         axis = (exc.kind or "budget").replace("_", " ")
-        return (f"\n\n[The budget for this agent is exceeded — {axis} "
+        whose = ("shared by every process" if getattr(exc, "shared", False)
+                 else "for this agent")
+        return (f"\n\n[The budget {whose} is exceeded — {axis} "
                 f"{spent} of {limit}. The answer above is what it completed "
                 f"before stopping.]")
 

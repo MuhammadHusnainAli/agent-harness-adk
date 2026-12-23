@@ -205,6 +205,21 @@ class CircuitBreaker:
     def reset(self) -> None:
         self.record_success()
 
+    # What the provider calls. Here they act on this process's state; a
+    # `SharedCircuitBreaker` reads and writes a store every process shares.
+    async def aallow(self) -> bool:
+        return self.allow()
+
+    async def arecord(self, ok: bool) -> None:
+        if ok:
+            self.record_success()
+        else:
+            self.record_failure()
+
+    async def arelease(self) -> None:
+        """Give back a probe slot taken by a call that never finished."""
+        self._probing = False
+
 
 # --- reading what the provider told us --------------------------------------------
 

@@ -63,14 +63,16 @@ class PostgresMemory(SQLMemoryStore):
             await self._pool.open()
             return self._pool
 
-    async def _execute(self, sql: str, params: tuple[Any, ...] = ()) -> None:
+    async def _execute(self, sql: str, params: tuple[Any, ...] = ()) -> int | None:
         pool = await self._ensure_pool()
         if self._driver == "asyncpg":
             async with pool.acquire() as conn:
-                await conn.execute(sql, *params)
-            return
+                # The command tag: "UPDATE 1", "INSERT 0 1", "CREATE TABLE".
+                last = str(await conn.execute(sql, *params)).rpartition(" ")[2]
+            return int(last) if last.isdigit() else None
         async with pool.connection() as conn, conn.cursor() as cur:
             await cur.execute(sql, params)
+            return cur.rowcount
 
     async def _fetch(self, sql: str,
                      params: tuple[Any, ...] = ()) -> list[dict[str, Any]]:

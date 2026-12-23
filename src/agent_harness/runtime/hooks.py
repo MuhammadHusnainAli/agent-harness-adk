@@ -61,10 +61,21 @@ class HookContext:
     reason: str = ""
     replacement: Any = None
     replaced: bool = False
+    paused: bool = False
+    pause_call: dict[str, Any] = field(default_factory=dict)
 
     def block(self, reason: str = "blocked by hook") -> None:
         self.blocked = True
         self.reason = reason
+
+    def pause(self, reason: str, **call: Any) -> None:
+        """(pre_tool) Stop the run at this call until people decide it, where
+        the run can be stopped and picked up again — `data["pausable"]` says
+        whether it can. `call` sets how it is decided: `needs` (how many
+        distinct people), `self_approval`, `rules`."""
+        self.paused = True
+        self.reason = reason
+        self.pause_call = call
 
     def replace(self, value: Any) -> None:
         """Swap the arguments (pre_tool) or the result (post_tool/post_model)."""

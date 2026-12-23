@@ -410,6 +410,9 @@ impl Workspace for LocalWorkspace {
             .await
             .map_err(|e| ws_error(format!("could not write {path}: {e}"), "fs_write"))?;
         file.write_all(content).await.map_err(|e| ws_error(format!("could not write {path}: {e}"), "fs_write"))?;
+        // Tokio writes files in the background: without this the content may
+        // not be there yet, and a failed write would go unnoticed.
+        file.flush().await.map_err(|e| ws_error(format!("could not write {path}: {e}"), "fs_write"))?;
         // Python counts characters of the text it was given.
         Ok(String::from_utf8_lossy(content).chars().count())
     }
@@ -786,5 +789,17 @@ mod tests {
         assert!(root.exists());
         broker.close().await;
         assert!(!root.exists(), "a temporary root is removed");
+    }
+
+    #[tokio::test]
+    async fn a_write_is_in_the_file_when_it_returns() {
+        let root = std::env::temp_dir().join(format!("ah-ws-flush-{}", uuid::Uuid::new_v4()));
+        let ws = LocalWorkspace::new(&root, WorkspaceOptions::default()).unwrap();
+        for i in 0..2000 {
+            let text = format!("contents {i}");
+            ws.write("note.txt", text.as_bytes(), false).await.unwrap();
+            assert_eq!(std::fs::read_to_string(root.join("note.txt")).unwrap(), text);
+        }
+        let _ = std::fs::remove_dir_all(root);
     }
 }

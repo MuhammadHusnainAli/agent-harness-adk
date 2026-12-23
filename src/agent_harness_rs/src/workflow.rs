@@ -729,7 +729,7 @@ impl WorkflowBuilder {
         let spec = self.spec;
         let name = spec.name.clone();
         if !spec.openapi.is_empty() {
-            return Err(Error::config("the `openapi` section is not in the Rust port yet (M5; see track.md)"));
+            return Err(Error::config("the `openapi` section is not in the Rust port yet; give the agent an OpenAPIToolkit instead"));
         }
         let mut root = match (&spec.steps, &spec.graph) {
             (Some(s), None) => Step::container("_root", Some(s.clone()), None),

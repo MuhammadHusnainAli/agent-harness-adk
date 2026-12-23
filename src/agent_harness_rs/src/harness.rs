@@ -7,8 +7,7 @@
 //! Besides the provider, router, hooks, policy, sessions and budget it holds
 //! the records kept of every run — the audit trail, the journal, the tracer,
 //! checkpoints, deliverables — and the stop switch, the result cache, service
-//! health and the approvals desk. Scheduler, workspaces and governance arrive
-//! with their milestones (see `track.md`).
+//! health and the approvals desk.
 
 use std::path::Path;
 use std::sync::{Arc, Mutex};

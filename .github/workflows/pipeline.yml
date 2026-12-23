@@ -1,17 +1,19 @@
-# One pipeline, one file. Every stage gates the next, so nothing reaches PyPI
-# that has not been linted, tested on all five Python versions, code-scanned and
-# audited for known vulnerabilities — in that order.
+# One pipeline, one file. Every stage gates the next, so nothing reaches PyPI or
+# crates.io that has not been linted, tested on all five Python versions and in
+# Rust, code-scanned and audited for known vulnerabilities.
 #
-#   lint → test (3.10–3.14) → CodeQL → dependency audit → build → publish → release
+#   lint → test (Python 3.10–3.14, Rust) → CodeQL → audit → build
+#        → publish (PyPI, then crates.io) → release
 #
-# Publishing only happens on a `v*` tag; every other trigger stops after build.
+# A push to main publishes when the version in pyproject.toml is not on the
+# registries yet. Merging a version bump is the release; any other merge stops
+# after build. Python and Rust always carry the same version.
 
 name: Pipeline
 
 on:
   push:
     branches: [main]
-    tags: ["v*"]
   pull_request:
     branches: [main]
   schedule:
@@ -23,8 +25,8 @@ permissions:
 
 concurrency:
   group: pipeline-${{ github.ref }}
-  # Never cancel a release that is mid-flight.
-  cancel-in-progress: ${{ github.ref_type != 'tag' }}
+  # Never cancel a release that is mid-flight: only a pull request's older runs.
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 env:
   UV_FROZEN: "1"          # fail if uv.lock is stale rather than silently relocking
@@ -41,14 +43,15 @@ jobs:
         with:
           enable-cache: true
 
-      - name: the tag matches the version in pyproject
-        if: github.ref_type == 'tag'
+      - name: Python and Rust carry the same version
         run: |
-          tag="${GITHUB_REF_NAME#v}"
-          version="$(grep -m1 '^version = ' pyproject.toml | cut -d'"' -f2)"
-          echo "tag=$tag pyproject=$version"
-          if [ "$tag" != "$version" ]; then
-            echo "::error::tag v$tag does not match version $version in pyproject.toml"
+          first() { grep -m1 "$1" "$2" | cut -d'"' -f2; }
+          py="$(first '^version = ' pyproject.toml)"
+          rs="$(first '^version = ' src/agent_harness_rs/Cargo.toml)"
+          module="$(first '^__version__ = ' src/agent_harness/__init__.py)"
+          echo "pyproject=$py module=$module crate=$rs"
+          if [ "$py" != "$rs" ] || [ "$py" != "$module" ]; then
+            echo "::error::versions differ: pyproject.toml $py, __version__ $module, Cargo.toml $rs"
             exit 1
           fi
 
@@ -82,10 +85,26 @@ jobs:
             (cd examples && uv run python "$(basename "$example")" > /dev/null)
           done
 
+  test-rust:
+    name: 2 · test rust
+    needs: lint
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: src/agent_harness_rs
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7
+      - run: rustup toolchain install stable --profile minimal && rustup default stable
+      - run: cargo test --locked
+      - name: every feature compiles
+        run: cargo check --locked --all-features --all-targets
+      - name: the example runs without an API key
+        run: cargo run --locked --example quickstart
+
   # ------------------------------------------------------- 3. code scanning --
   codeql:
     name: 3 · CodeQL (${{ matrix.language }})
-    needs: test
+    needs: [test, test-rust]
     runs-on: ubuntu-latest
     permissions:
       security-events: write   # required to upload the results
@@ -114,9 +133,6 @@ jobs:
         uses: github/codeql-action/analyze@1c5b675653bb5c22dbe9b12b556ec555138e09fd  # v4
         with:
           category: "/language:${{ matrix.language }}"
-          # Results can only be attached to a branch or a PR. On a tag the commit
-          # has already been scanned on main, so analyse but do not upload.
-          upload: ${{ github.ref_type == 'tag' && 'never' || 'always' }}
 
   # ------------------------------------------------ 4. vulnerability scanning --
   audit:
@@ -141,11 +157,26 @@ jobs:
           uv export --no-emit-project --format requirements-txt -o requirements.dev.txt
           uvx pip-audit -r requirements.dev.txt --desc
 
+  audit-rust:
+    name: 4 · dependency audit (rust)
+    needs: codeql
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7
+      - run: rustup toolchain install stable --profile minimal && rustup default stable
+      - run: cargo install cargo-audit --locked
+      - run: cargo audit
+        working-directory: src/agent_harness_rs
+
   # --------------------------------------------------------------- 5. build --
   build:
     name: 5 · build
-    needs: audit
+    needs: [audit, audit-rust]
     runs-on: ubuntu-latest
+    outputs:
+      version: ${{ steps.versions.outputs.version }}
+      pypi: ${{ steps.versions.outputs.pypi }}
+      crates: ${{ steps.versions.outputs.crates }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7
       - uses: astral-sh/setup-uv@c18668ad3cf93ea998bef934396af7bb5c839dc7  # v10.2.0
@@ -178,11 +209,35 @@ jobs:
           path: dist/
           if-no-files-found: error
 
+      - name: the crate packages and builds on its own
+        working-directory: src/agent_harness_rs
+        run: |
+          rustup toolchain install stable --profile minimal && rustup default stable
+          cargo package --locked
+
+      - name: which registries do not have this version yet
+        id: versions
+        run: |
+          version="$(grep -m1 '^version = ' pyproject.toml | cut -d'"' -f2)"
+          # 200: there. 404: not there. Anything else is no answer, so stop.
+          pypi="$(curl -sS --retry 3 -o /dev/null -w '%{http_code}' \
+            "https://pypi.org/pypi/agent-harness-adk/$version/json")"
+          crates="$(curl -sS --retry 3 -o index.txt -w '%{http_code}' \
+            https://index.crates.io/ag/en/agent-harness-adk)"
+          case "$pypi" in 200) pypi=false ;; 404) pypi=true ;; *) echo "::error::PyPI said $pypi"; exit 1 ;; esac
+          case "$crates" in
+            200) if grep -qF "\"vers\":\"$version\"" index.txt; then crates=false; else crates=true; fi ;;
+            404) crates=true ;;
+            *) echo "::error::crates.io said $crates"; exit 1 ;;
+          esac
+          echo "version=$version publish to pypi=$pypi crates.io=$crates"
+          { echo "version=$version"; echo "pypi=$pypi"; echo "crates=$crates"; } >> "$GITHUB_OUTPUT"
+
   # ------------------------------------------------------------- 6. publish --
   publish:
     name: 6 · publish to PyPI
     needs: build
-    if: github.ref_type == 'tag'
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main' && needs.build.outputs.pypi == 'true'
     runs-on: ubuntu-latest
     environment:
       name: pypi
@@ -196,11 +251,37 @@ jobs:
           path: dist/
       - uses: pypa/gh-action-pypi-publish@dc37677b2e1c63e2034f94d8a5b11f265b73ba33  # release/v1
 
+  # After PyPI, so approving that one releases both. Runs too when PyPI already
+  # has the version, which is what lets a half-finished release be re-run.
+  publish-crate:
+    name: 6 · publish to crates.io
+    needs: [build, publish]
+    if: >-
+      !cancelled() && github.event_name == 'push' && github.ref == 'refs/heads/main'
+      && needs.build.result == 'success' && needs.build.outputs.crates == 'true'
+      && (needs.publish.result == 'success' || needs.publish.result == 'skipped')
+    runs-on: ubuntu-latest
+    environment:
+      name: rust
+      url: https://crates.io/crates/agent-harness-adk
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7
+      - run: rustup toolchain install stable --profile minimal && rustup default stable
+      # Built and verified in the build job; nothing is compiled next to the token.
+      - run: cargo publish --locked --no-verify
+        working-directory: src/agent_harness_rs
+        env:
+          CARGO_REGISTRY_TOKEN: ${{ secrets.CARGO_REGISTRY_TOKEN }}
+
   # ------------------------------------------------------------- 7. release --
   release:
     name: 7 · GitHub release
-    needs: publish
-    if: github.ref_type == 'tag'
+    needs: [build, publish, publish-crate]
+    if: >-
+      !cancelled() && github.event_name == 'push' && github.ref == 'refs/heads/main'
+      && needs.build.result == 'success'
+      && (needs.build.outputs.pypi == 'true' || needs.build.outputs.crates == 'true')
+      && needs.publish.result != 'failure' && needs.publish-crate.result != 'failure'
     runs-on: ubuntu-latest
     permissions:
       contents: write
@@ -211,19 +292,24 @@ jobs:
           name: dist
           path: dist/
 
-      - name: cut the release with this version's changelog section
+      - name: tag it and cut the release with this version's changelog section
         env:
           GH_TOKEN: ${{ github.token }}
+          VERSION: ${{ needs.build.outputs.version }}
         run: |
-          version="${GITHUB_REF_NAME#v}"
-          awk -v v="$version" '
+          if gh release view "v$VERSION" > /dev/null 2>&1; then
+            echo "v$VERSION is already released"
+            exit 0
+          fi
+          awk -v v="$VERSION" '
             $0 ~ "^## \\[" v "\\]" {found=1; next}
             found && /^## \[/ {exit}
             found {print}
           ' CHANGELOG.md > release-notes.md
           if [ ! -s release-notes.md ]; then
-            echo "Release $GITHUB_REF_NAME" > release-notes.md
+            echo "Release v$VERSION" > release-notes.md
           fi
-          gh release create "$GITHUB_REF_NAME" dist/* \
-            --title "$GITHUB_REF_NAME" \
+          gh release create "v$VERSION" dist/* \
+            --target "$GITHUB_SHA" \
+            --title "v$VERSION" \
             --notes-file release-notes.md

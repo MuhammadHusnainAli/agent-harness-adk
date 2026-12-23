@@ -17,8 +17,11 @@ from __future__ import annotations
 
 import asyncio
 import json
+import os
 import time
 from abc import ABC, abstractmethod
+from collections.abc import Iterator
+from contextlib import contextmanager
 from pathlib import Path
 from typing import Any
 
@@ -297,6 +300,40 @@ class InMemorySessionStore(SessionStore):
         self._sessions.pop(session_id, None)
 
 
+@contextmanager
+def exclusive(path: Path, *, wait: float = 10.0, stale: float = 30.0) -> Iterator[bool]:
+    """Hold `path` against every other process on this machine — and every
+    task in this one — for as long as the block runs.
+
+    A check-then-write has to be one step for every process that shares a
+    directory, not only for this one. A lock file created with O_EXCL is the
+    one thing a filesystem gives to exactly one of them. A lock older than
+    `stale` seconds is taken to belong to a process that died mid-write. Yields
+    False when it could not be had within `wait` seconds.
+    """
+    lock = path.with_suffix(path.suffix + ".lock")
+    deadline = time.monotonic() + wait
+    while True:
+        try:
+            os.close(os.open(lock, os.O_CREAT | os.O_EXCL | os.O_WRONLY))
+            break
+        except FileExistsError:
+            try:
+                if time.time() - lock.stat().st_mtime > stale:
+                    lock.unlink(missing_ok=True)       # its holder died mid-write
+                    continue
+            except OSError:
+                continue
+            if time.monotonic() > deadline:
+                yield False
+                return
+            time.sleep(0.002)
+    try:
+        yield True
+    finally:
+        lock.unlink(missing_ok=True)
+
+
 class FileSessionStore(DurableSessionStore):
     """One JSON file per session under `root`. For one machine.
 
@@ -329,14 +366,21 @@ class FileSessionStore(DurableSessionStore):
             return 0
 
     def _replace(self, path: Path, payload: str, expect: int) -> bool:
-        # A file written before sessions were versioned reads as 0, and so does
-        # a session loaded from it: the first save after an upgrade goes through.
-        if self._held_version(path) != expect:
-            return False
-        scratch = path.with_suffix(f".{new_id()}.tmp")
-        scratch.write_text(payload, encoding="utf-8")
-        scratch.replace(path)
-        return True
+        # The version is checked and the file replaced under one lock that every
+        # process sharing this directory respects — two processes that loaded
+        # the same version cannot both save over it.
+        with exclusive(path) as held:
+            if not held:
+                return False
+            # A file written before sessions were versioned reads as 0, and so
+            # does a session loaded from it: the first save after an upgrade
+            # goes through.
+            if self._held_version(path) != expect:
+                return False
+            scratch = path.with_suffix(f".{new_id()}.tmp")
+            scratch.write_text(payload, encoding="utf-8")
+            scratch.replace(path)
+            return True
 
     async def _write(self, session: Session, expect: int) -> bool:
         payload = session.model_dump_json(indent=2)

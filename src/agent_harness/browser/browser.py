@@ -57,6 +57,9 @@ __all__ = ["Browser", "find_browser"]
 
 _Timeout = (TimeoutError, asyncio.TimeoutError)
 
+#: Seconds a browser gets to start. A cold one on a busy machine is slow.
+START_TIMEOUT = 60.0
+
 _NAMES = ("google-chrome", "google-chrome-stable", "chromium", "chromium-browser",
           "chrome", "microsoft-edge", "microsoft-edge-stable", "msedge", "brave-browser")
 _PATHS = (
@@ -548,7 +551,7 @@ class Browser:
         # Whatever happens to this object, the browser does not outlive it.
         self._finalizer = weakref.finalize(self, _stop_process, proc, self._profile)
 
-        deadline = time.monotonic() + 20
+        deadline = time.monotonic() + START_TIMEOUT
         while time.monotonic() < deadline:
             if proc.poll() is not None:
                 break

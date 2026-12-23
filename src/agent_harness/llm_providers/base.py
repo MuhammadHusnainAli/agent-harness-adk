@@ -28,6 +28,7 @@ if TYPE_CHECKING:  # httpx is imported on the first call, not on import
 
 from ..errors import (
     AuthenticationError,
+    ConfigurationError,
     ProviderConnectionError,
     ProviderError,
     ProviderTimeoutError,
@@ -199,17 +200,18 @@ def provider_for_model(model: str) -> str:
 
 
 def estimate_cost(model: str, usage: Usage) -> float:
-    """Dollars for one call. Unknown models cost nothing — never guess a price up."""
+    """Dollars for one call. Unknown models cost nothing — never guess a price up —
+    except what the provider charged for its own searches and code runs."""
     info = model_info(model)
     if info is None:
-        return 0.0
+        return round(usage.hosted_cost_usd, 8)
     cost = (
         usage.input_tokens * info.input_cost
         + usage.output_tokens * info.output_cost
         + usage.cache_read_tokens * (info.cache_read_cost or info.input_cost)
         + usage.cache_write_tokens * (info.cache_write_cost or info.input_cost)
     ) / 1_000_000
-    return round(cost, 8)
+    return round(cost + usage.hosted_cost_usd, 8)
 
 
 class CompletionRequest(BaseModel):
@@ -229,6 +231,9 @@ class CompletionRequest(BaseModel):
     system: str | None = None
     tools: list[ToolSchema] = Field(default_factory=list)
     tool_choice: str | dict[str, Any] | None = None  # auto | any | none | {"name": ...}
+    #: Tools the provider runs itself — `agent_harness.hosted`. A provider that
+    #: has no such tool refuses the request rather than quietly leaving it out.
+    hosted: list[Any] = Field(default_factory=list)
 
     # --- how much ------------------------------------------------------------
     max_tokens: int = Field(8192, ge=1)
@@ -273,6 +278,22 @@ class CompletionRequest(BaseModel):
     def merged(self, **overrides: Any) -> CompletionRequest:
         """A copy with some fields changed — used when walking a fallback chain."""
         return self.model_copy(update=overrides)
+
+
+class BatchStatus(BaseModel):
+    """Where a batch submitted to a provider's batch API stands."""
+
+    id: str
+    provider: str
+    #: running · done · failed · cancelled · expired
+    state: Literal["running", "done", "failed", "cancelled", "expired"] = "running"
+    #: How many requests are done, failed, still to go — as the provider counts.
+    counts: dict[str, int] = Field(default_factory=dict)
+    raw: dict[str, Any] = Field(default_factory=dict, repr=False)
+
+    @property
+    def finished(self) -> bool:
+        return self.state != "running"
 
 
 class ProviderField(BaseModel):
@@ -479,10 +500,40 @@ class Provider(ABC):
 
     async def _post(self, path: str, payload: dict[str, Any], *,
                     params: dict[str, str] | None = None,
-                    timeout: float | None = None) -> dict[str, Any]:
+                    timeout: float | None = None,
+                    headers: dict[str, str] | None = None) -> dict[str, Any]:
         """POST JSON, get JSON — with every retry and safety rail applied."""
         return await self._request("POST", self._url(path), payload=payload,
-                                   params=params, timeout=timeout)
+                                   params=params, timeout=timeout, headers=headers)
+
+    async def _text(self, path: str, *, headers: dict[str, str] | None = None) -> str:
+        """GET something that is not JSON — a JSONL file of batch results."""
+        resp, release = await self._request("GET", self._url(path), stream=True,
+                                            headers={"accept": "*/*", **(headers or {})})
+        try:
+            return (await resp.aread()).decode("utf-8", errors="replace")
+        finally:
+            await resp.aclose()
+            release()
+
+    async def _multipart(self, path: str, fields: dict[str, str], *, filename: str,
+                         data: bytes, media_type: str, field: str = "file",
+                         headers: dict[str, str] | None = None) -> dict[str, Any]:
+        """POST a file as multipart/form-data, under the same retries and rails."""
+        import uuid
+
+        boundary = f"agent-harness-{uuid.uuid4().hex}"
+        parts: list[bytes] = []
+        for name, value in fields.items():
+            parts.append(f"--{boundary}\r\nContent-Disposition: form-data; "
+                         f"name=\"{name}\"\r\n\r\n{value}\r\n".encode())
+        parts.append(f"--{boundary}\r\nContent-Disposition: form-data; name=\"{field}\"; "
+                     f"filename=\"{filename}\"\r\nContent-Type: {media_type}\r\n\r\n"
+                     .encode())
+        body = b"".join(parts) + data + f"\r\n--{boundary}--\r\n".encode()
+        return await self._request("POST", self._url(path), content=body,
+                                   content_type=f"multipart/form-data; boundary={boundary}",
+                                   headers=headers)
 
     async def _get(self, path: str, *, params: dict[str, str] | None = None,
                    timeout: float | None = None) -> dict[str, Any]:
@@ -491,22 +542,25 @@ class Provider(ABC):
 
     async def _stream_lines(self, path: str, payload: dict[str, Any], *,
                             params: dict[str, str] | None = None,
-                            timeout: float | None = None) -> AsyncIterator[str]:
+                            timeout: float | None = None,
+                            headers: dict[str, str] | None = None) -> AsyncIterator[str]:
         """POST and yield the response line by line (SSE). Opening the stream is
         retried like any call; a failure once bytes are flowing is raised, and
         `stream()` decides whether it is still safe to start over."""
         async for chunk in self._stream_raw(path, payload, params=params,
-                                            timeout=timeout, lines=True):
+                                            timeout=timeout, lines=True, headers=headers):
             yield chunk  # type: ignore[misc]
 
     async def _stream_raw(self, path: str, payload: dict[str, Any], *,
                           params: dict[str, str] | None = None,
                           timeout: float | None = None,
-                          lines: bool = False) -> AsyncIterator[str | bytes]:
+                          lines: bool = False,
+                          headers: dict[str, str] | None = None) -> AsyncIterator[str | bytes]:
         import httpx
 
         resp, release = await self._request("POST", self._url(path), payload=payload,
-                                            params=params, timeout=timeout, stream=True)
+                                            params=params, timeout=timeout, stream=True,
+                                            headers=headers)
         try:
             source = resp.aiter_lines() if lines else resp.aiter_bytes()
             async for chunk in source:
@@ -525,7 +579,8 @@ class Provider(ABC):
 
     async def _request(self, method: str, url: str, *, payload: dict[str, Any] | None = None,
                        params: dict[str, str] | None = None, timeout: float | None = None,
-                       stream: bool = False) -> Any:
+                       stream: bool = False, headers: dict[str, str] | None = None,
+                       content: bytes | None = None, content_type: str = "") -> Any:
         """The one place a request goes out. Retries, classifies, and keeps score.
 
         Returns parsed JSON, or — with ``stream=True`` — ``(response, release)``,
@@ -537,7 +592,7 @@ class Provider(ABC):
         stats = self.stats
         circuit: CircuitBreaker | None = getattr(self, "circuit", None)
         stats.calls += 1
-        if circuit is not None and not circuit.allow():
+        if circuit is not None and not await circuit.aallow():
             stats.circuit_rejections += 1
             stats.failed += 1
             wait = circuit.retry_in()
@@ -547,12 +602,13 @@ class Provider(ABC):
                 provider=self.name, retry_after=wait, retryable=True)
 
         body = (json.dumps(payload, separators=(",", ":"), default=str).encode()
-                if payload is not None else b"")
+                if payload is not None else (content or b""))
         base_headers = {"accept": "text/event-stream" if stream else "application/json",
                         "user-agent": _user_agent(),
                         **({"content-type": "application/json"} if payload is not None
-                           else {}),
-                        **getattr(self, "extra_headers", {})}
+                           else {"content-type": content_type} if content_type else {}),
+                        **getattr(self, "extra_headers", {}),
+                        **(headers or {})}
         per_try = None
         if timeout:
             per_try = httpx.Timeout(timeout, connect=min(timeout,
@@ -597,7 +653,7 @@ class Provider(ABC):
                         stats.last_request_id = rid
                     if resp.status_code < 300:
                         if stream:
-                            self._settle(ok=True)
+                            await self._settle(ok=True)
                             settled = True
                             return resp, release
                         try:
@@ -609,7 +665,7 @@ class Provider(ABC):
                                 status=resp.status_code, request_id=rid)
                         else:
                             release()
-                            self._settle(ok=True)
+                            await self._settle(ok=True)
                             settled = True
                             return data
                     else:
@@ -640,7 +696,7 @@ class Provider(ABC):
                     stats.last_error = f"{type(error).__name__}: {error}"
                     error._final = True  # type: ignore[attr-defined]
                     # A 4xx still proves the provider is up; only the request was bad.
-                    self._settle(ok=False,
+                    await self._settle(ok=False,
                                  healthy=not error.retryable and error.status is not None)
                     settled = True
                     raise error
@@ -654,9 +710,12 @@ class Provider(ABC):
                 await self._pause(delay)
         finally:
             if not settled and circuit is not None:
-                circuit._probing = False             # cancelled mid-probe: free the slot
+                try:
+                    await circuit.arelease()         # cancelled mid-probe: free the slot
+                except Exception:  # noqa: S110 - a probe lease lapses by itself
+                    pass
 
-    def _settle(self, *, ok: bool, healthy: bool | None = None) -> None:
+    async def _settle(self, *, ok: bool, healthy: bool | None = None) -> None:
         stats = self.stats
         if ok:
             stats.succeeded += 1
@@ -664,10 +723,7 @@ class Provider(ABC):
             stats.failed += 1
         circuit: CircuitBreaker | None = getattr(self, "circuit", None)
         if circuit is not None:
-            if ok if healthy is None else healthy:
-                circuit.record_success()
-            else:
-                circuit.record_failure()
+            await circuit.arecord(ok if healthy is None else healthy)
 
     def _next_delay(self, error: ProviderError, attempt: int, elapsed: float,
                     policy: RetryPolicy) -> float | None:
@@ -818,6 +874,54 @@ class Provider(ABC):
 
     async def embed(self, texts: list[str], model: str | None = None) -> list[list[float]]:
         raise NotImplementedError(f"{self.name} has no embedding endpoint wired up")
+
+    # ---- the provider's own services: files, batches, hosted tools -------------
+    #: The hosted tools (`agent_harness.hosted`) this backend can run: some of
+    #: "web_search", "code_execution", "computer".
+    hosted_tools: ClassVar[frozenset[str]] = frozenset()
+
+    def check_hosted(self, req: CompletionRequest) -> None:
+        """Refuse a hosted tool this backend does not have — never send the
+        request without it as if nothing were missing."""
+        for tool in req.hosted:
+            if tool.kind not in self.hosted_tools:
+                have = ", ".join(sorted(self.hosted_tools)) or "none"
+                raise ConfigurationError(
+                    f"{self.name} has no hosted {tool.kind} (it has: {have}) — use "
+                    "the library's own tool, which works on every model")
+
+    def uploads(self, block: MediaBlock) -> bool:
+        """Can `block` go to this backend's file store, to be sent by reference?"""
+        return False
+
+    async def upload(self, block: MediaBlock) -> MediaBlock:
+        """Put `block` in this backend's file store. Returns it with `file_id`
+        set, to be sent by reference instead of inline."""
+        raise ConfigurationError(f"{self.name} has no file uploads here")
+
+    async def batch_submit(self, requests: list[tuple[str, CompletionRequest]]) -> str:
+        """Hand a set of requests to the provider's batch API — cheaper, and
+        answered within its window (usually a day) rather than now. Returns the
+        batch id. Each request is (your key for it, the request)."""
+        raise ConfigurationError(f"{self.name} has no batch API here")
+
+    async def batch_status(self, batch_id: str) -> BatchStatus:
+        raise ConfigurationError(f"{self.name} has no batch API here")
+
+    async def batch_results(self, batch_id: str) -> dict[str, ModelResponse | ProviderError]:
+        """Each request's answer by its key — or the error it ended in."""
+        raise ConfigurationError(f"{self.name} has no batch API here")
+
+    async def batch_cancel(self, batch_id: str) -> BatchStatus:
+        raise ConfigurationError(f"{self.name} has no batch API here")
+
+    #: What a batch costs against the same calls made now.
+    batch_discount: ClassVar[float] = 0.5
+
+    def _batched(self, response: ModelResponse) -> ModelResponse:
+        """A batch answer, priced at the batch rate."""
+        response.usage.cost_usd = round(response.usage.cost_usd * self.batch_discount, 8)
+        return response
 
     async def list_models(self) -> list[str]:
         """Model ids this account can use, straight from the provider."""

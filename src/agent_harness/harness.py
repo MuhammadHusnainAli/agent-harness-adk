@@ -11,6 +11,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
+from .errors import ConfigurationError
 from .guardrails import Guardrails
 from .llm_providers.base import Provider
 from .memory.base import InMemoryStore, MemoryStore
@@ -33,6 +34,12 @@ from .runtime.workspace import WorkspaceBroker
 from .spec import SpecCompiler
 
 __all__ = ["Harness"]
+
+
+def _file_jobs(path: Path) -> Any:
+    from .runtime.jobs import JobQueue, job_store
+
+    return JobQueue(job_store(f"sqlite:///{path}"))
 
 
 def _file_approvals(path: Path) -> Any:
@@ -77,8 +84,27 @@ class Harness:
     #: With one, a tool that asks and has no approver pauses the run instead of
     #: being refused, and `agent.resume_approval(id)` carries it on.
     approvals: Any = None
+    #: Where the limits every replica must share are kept: the requests and
+    #: tokens per minute, `budget`'s `max_usd` and `max_tokens`, and each
+    #: provider's circuit breaker. A `SharedState`, a URL ("redis://…",
+    #: "postgresql://…", "sqlite:///limits.db"), or True for the database the
+    #: sessions are in. None: each process keeps its own.
+    shared: Any = None
+    #: With `shared`, the budget is a total per this many seconds — 86_400 is
+    #: per day. None: one total until it is reset.
+    budget_period: float | None = None
+    #: Keys in the shared store start with this, so harnesses that should not
+    #: share limits can share a store.
+    shared_scope: str = "harness"
+    #: Where runs queued for a worker are kept — a `JobQueue`, a `JobStore`, a
+    #: URL, or True for the database the sessions are in. With one,
+    #: `agent.submit(task)` queues a run and `Worker` processes carry it out,
+    #: picking a run up from its last step if the worker running it dies.
+    jobs: Any = None
     _guard: BudgetGuard | None = field(default=None, repr=False)
     _rate: RateGuard | None = field(default=None, repr=False)
+    _ledger: Any = field(default=None, repr=False)
+    _schedules: Any = field(default=None, repr=False)
 
     def __post_init__(self) -> None:
         # A connection string is as good as a store: "postgresql://…",
@@ -110,6 +136,32 @@ class Harness:
                 self.approvals.audit = self.audit.record
         else:
             self.approvals = None
+        if self.shared is not None and self.shared is not False:
+            from .runtime.shared import shared_state
+
+            if self.shared is True:
+                if isinstance(self.sessions, InMemorySessionStore):
+                    raise ConfigurationError(
+                        "shared=True keeps the limits where the sessions are, and "
+                        "these sessions are in this process only — pass sessions= "
+                        "a database, or shared= a URL of its own")
+                self.shared = shared_state(self.sessions)
+            else:
+                self.shared = shared_state(self.shared)
+        else:
+            self.shared = None
+        if self.jobs is not None and self.jobs is not False:
+            from .runtime.jobs import JobQueue, job_store
+
+            if not isinstance(self.jobs, JobQueue):
+                self.jobs = JobQueue(job_store(
+                    self.sessions if self.jobs is True else self.jobs))
+            if self.jobs.audit is None:
+                self.jobs.audit = self.audit.record
+            # Workers fire the schedules kept beside the jobs as they wait.
+            _ = self.schedules
+        else:
+            self.jobs = None
         if self.governance is not None:
             self.governance.attach(self)
 
@@ -128,8 +180,56 @@ class Harness:
     def rate(self) -> RateGuard:
         """Throughput limiter shared by every agent on this harness."""
         if self._rate is None:
-            self._rate = RateGuard(self.rate_limit)
+            self._rate = RateGuard(self.rate_limit, state=self.shared,
+                                   key=f"{self.shared_scope}:rate")
         return self._rate
+
+    @property
+    def ledger(self) -> Any:
+        """The budget every replica shares — a `SharedBudget` — or None when the
+        limits are not shared or the budget has no `max_usd` or `max_tokens`."""
+        if self.shared is None or (self.budget.max_usd is None
+                                   and self.budget.max_tokens is None):
+            return None
+        if self._ledger is None or self._ledger.budget is not self.budget:
+            from .runtime.shared import SharedBudget
+
+            self._ledger = SharedBudget(self.shared, self.budget,
+                                        key=f"{self.shared_scope}:budget",
+                                        period=self.budget_period)
+        return self._ledger
+
+    @property
+    def schedules(self) -> Any:
+        """Runs on a timetable — cron, RRULE or one time — kept where the
+        sessions are and queued on `jobs` when due. Workers fire them."""
+        if self.jobs is None:
+            raise ConfigurationError(
+                "schedules run through the job queue — pass jobs=True (or a store) "
+                "to the Harness")
+        if self._schedules is None:
+            from .runtime.schedules import Schedules, SessionScheduleStore
+
+            self._schedules = Schedules(SessionScheduleStore(self.sessions), self.jobs,
+                                        audit=self.audit.record)
+            self.jobs.schedules = self._schedules
+        return self._schedules
+
+    def adopt(self, provider: Any) -> Any:
+        """Give a provider the shared circuit breaker for its endpoint, so its
+        failures count for every replica. A no-op when nothing is shared."""
+        if self.shared is None or not isinstance(provider, Provider):
+            return provider
+        from .llm_providers.resilience import CircuitBreaker
+        from .runtime.shared import SharedCircuitBreaker
+
+        circuit = getattr(provider, "circuit", None)
+        if type(circuit) is CircuitBreaker:
+            where = getattr(provider, "base_url", "") or ""
+            provider.circuit = SharedCircuitBreaker(
+                self.shared, f"{self.shared_scope}:circuit:{provider.name}:{where}",
+                circuit.failure_threshold, circuit.reset_timeout)
+        return provider
 
     @property
     def replayer(self) -> Replayer:
@@ -172,6 +272,7 @@ class Harness:
             "deliverables": lambda: DeliverableStore(base / "deliverables"),
             "audit": lambda: AuditTrail(base / "audit.jsonl"),
             "approvals": lambda: _file_approvals(base / "approvals"),
+            "jobs": lambda: _file_jobs(base / "jobs.db"),
         }
         built = {name: (make() if callable(make) and name != "tracer" else make)
                  for name, make in parts.items() if name not in kwargs}
@@ -191,8 +292,10 @@ class Harness:
         from .sessions import session_provider
 
         store = memory_provider(url)
-        # A run paused for approval is kept beside the chats, in the same database.
+        # A run paused for approval, or queued for a worker, is kept beside the
+        # chats, in the same database.
         kwargs.setdefault("approvals", True)
+        kwargs.setdefault("jobs", True)
         return cls(memory_store=store, sessions=session_provider(store), **kwargs)
 
     @classmethod
@@ -229,5 +332,9 @@ class Harness:
         await close_all()
         await self.workspaces.aclose()
         await self.sessions.aclose()
+        if self.shared is not None:
+            await self.shared.aclose()
+        if self.jobs is not None:
+            await self.jobs.store.aclose()
         if self.speech is not None and hasattr(self.speech, "aclose"):
             await self.speech.aclose()

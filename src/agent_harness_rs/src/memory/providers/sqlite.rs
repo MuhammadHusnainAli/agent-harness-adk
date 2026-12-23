@@ -71,9 +71,9 @@ impl SqliteDriver {
         Ok(conn)
     }
 
-    async fn run(&self, sql: &str, params: Vec<SqlValue>, fetch: bool) -> Result<Vec<SqlRow>> {
+    async fn run(&self, sql: &str, params: Vec<SqlValue>, fetch: bool) -> Result<(Vec<SqlRow>, u64)> {
         let (conn, path, timeout, sql) = (self.conn.clone(), self.path.clone(), self.timeout, sql.to_string());
-        tokio::task::spawn_blocking(move || -> Result<Vec<SqlRow>> {
+        tokio::task::spawn_blocking(move || -> Result<(Vec<SqlRow>, u64)> {
             let mut held = conn.lock().unwrap_or_else(|p| p.into_inner());
             if held.is_none() {
                 *held = Some(Self::connect(&path, timeout).map_err(|e| db_error("sqlite", e))?);
@@ -82,8 +82,8 @@ impl SqliteDriver {
             let values: Vec<Lite> = params.into_iter().map(lite).collect();
             let fail = |e: rusqlite::Error| db_error("sqlite", e);
             if !fetch {
-                db.execute(&sql, rusqlite::params_from_iter(values)).map_err(fail)?;
-                return Ok(vec![]);
+                let changed = db.execute(&sql, rusqlite::params_from_iter(values)).map_err(fail)?;
+                return Ok((vec![], changed as u64));
             }
             let mut stmt = db.prepare(&sql).map_err(fail)?;
             let names: Vec<String> = stmt.column_names().map(str::to_string).collect();
@@ -96,7 +96,7 @@ impl SqliteDriver {
                 }
                 out.push(found);
             }
-            Ok(out)
+            Ok((out, 0))
         })
         .await
         .map_err(|e| Error::Io(e.to_string()))?
@@ -144,12 +144,12 @@ impl SqlDriver for SqliteDriver {
         Some("ON CONFLICT(doc_key) DO UPDATE SET text = excluded.text, updated = excluded.updated")
     }
 
-    async fn execute(&self, sql: &str, params: Vec<SqlValue>) -> Result<()> {
-        self.run(sql, params, false).await.map(|_| ())
+    async fn execute(&self, sql: &str, params: Vec<SqlValue>) -> Result<u64> {
+        Ok(self.run(sql, params, false).await?.1)
     }
 
     async fn fetch(&self, sql: &str, params: Vec<SqlValue>) -> Result<Vec<SqlRow>> {
-        self.run(sql, params, true).await
+        Ok(self.run(sql, params, true).await?.0)
     }
 
     fn epoch(&self) -> u64 {

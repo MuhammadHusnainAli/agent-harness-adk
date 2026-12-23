@@ -329,6 +329,8 @@ impl MemoryStore for FileStore {
         let _held = self.lock.lock().await;
         let mut file = tokio::fs::OpenOptions::new().create(true).append(true).open(&path).await.map_err(|e| io(e, &path))?;
         file.write_all(line.as_bytes()).await.map_err(|e| io(e, &path))?;
+        // Tokio writes files in the background; this waits until it is there.
+        file.flush().await.map_err(|e| io(e, &path))?;
         Ok(record)
     }
 
