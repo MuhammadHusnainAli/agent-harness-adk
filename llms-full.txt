@@ -3346,6 +3346,8 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   not happened. The row count now decides. (Rust: SQL sessions.)
 - The browser gets 60 seconds to start, not 20. A cold start on a busy machine
   could take longer.
+- Rust: a workspace file, or a memory in the file store, could be read back
+  empty or missing right after it was written. The write now finishes first.
 - Rust: an environment variable with a space or a quote reached a Daytona
   sandbox cut short, and part of its value could be run as a command.
 
