@@ -122,6 +122,19 @@ Database drivers are Cargo features: `sqlite` (default), `postgres`, `mysql`,
 - **Budgets.** `Budget { max_usd, max_tokens, max_steps, max_tool_calls, max_seconds, .. }`.
   By default hitting a ceiling ends the run cleanly with what it produced.
 - **Permissions.** `PolicyGate::new(Permission::Allow).deny(["shell"]).ask(["http_*"])`.
+- **Guardrails.** Any function, on what comes in and what goes out:
+  `AgentGuardrails::default().input(Guard::new("on_topic", |t: &str| (!t.contains("lawsuit"), "legal goes to a person"))).output(Guard::new("no_names", |t: &str| t.replace("Alice", "[name]")))`.
+  Return `()` to pass, a `String` to replace, `(false, "why")` to refuse.
+  `Guard::future` takes an async function, `Guard::check` a shipped check.
+  After `guardrails::register(guard)` it also goes by name, in code
+  (`Guard::named("on_topic")`) and in `agents.yaml` (`input: [on_topic, no_pii]`).
+- **Your guardrail service.** `.input(HTTPGuard::new("https://guards.internal/v1/pii")?.token(token))`
+  posts the text and reads `{"allowed", "reason", "text"}`. For a service with its
+  own JSON, use `.template(json!({"input": "{text}"}))`, `.refused("results.0.flagged")`
+  or `.verdict(|answer| ..)`. `GRPCGuard::new("toxicity", |text, ctx| async { .. })`
+  calls your `tonic` client, which this crate does not depend on. Both have
+  `.timeout`, `.retries` and `.on_error(OnError::Allow)`; an outage refuses by
+  default. In `agents.yaml`, give the address, or a mapping with `url` and `token_env`.
 - **Hooks.** `pre_model`, `model_egress`, `pre_tool`, `post_tool`, `run_start`, … block or rewrite.
 - **Sessions.** In memory or one JSON file each; versioned, so a stale save is merged or forked rather than lost.
 - **Output contracts.** `.output_type::<T>()`: the answer must deserialise into `T`, with retries.

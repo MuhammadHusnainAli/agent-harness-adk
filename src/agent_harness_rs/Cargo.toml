@@ -1,6 +1,6 @@
 [package]
 name = "agent-harness-adk"
-version = "0.3.0"
+version = "0.3.1"
 edition = "2024"
 rust-version = "1.88"
 description = "A fast, lightweight harness for building production AI agents: agents, tools, skills, prompts, providers and the runtime rails underneath them."

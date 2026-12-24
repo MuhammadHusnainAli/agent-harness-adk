@@ -922,20 +922,19 @@ impl RealtimeAgent {
         };
         if !heard.is_empty() || !said.is_empty() {
             // What was actually said, checked now that there is text to check.
-            let checked = (|| -> Result<(String, String)> {
-                let h = if heard.is_empty() { heard.clone() } else { harness.guardrails.check(&heard, "input", "voice")? };
-                let s = if said.is_empty() { said.clone() } else { inner.agent.content_guardrails().check(&said, "output", inner.agent.name())? };
-                Ok((h, s))
-            })();
-            match checked {
-                Ok((h, s)) => {
-                    heard = h;
-                    said = s;
+            for (text, place) in [(&mut heard, "input"), (&mut said, "output")] {
+                if text.is_empty() {
+                    continue;
                 }
-                Err(e) => {
-                    let detail: Map<String, Value> = [("reason".to_string(), json!(e.to_string().chars().take(300).collect::<String>()))].into_iter().collect();
-                    harness.audit.record(inner.agent.name(), "guardrail", "realtime", "warn", run_id, detail);
-                    let _ = out.send(VoiceEvent { text: format!("guardrail: {e}"), ..VoiceEvent::new(VoiceEventType::Error) });
+                match inner.agent.guard_text(text, place).await {
+                    Ok(t) => *text = t,
+                    Err(e) => {
+                        let detail: Map<String, Value> = [("reason".to_string(), json!(e.to_string().chars().take(300).collect::<String>()))].into_iter().collect();
+                        harness.audit.record(inner.agent.name(), "guardrail", "realtime", "warn", run_id, detail);
+                        let _ = out.send(VoiceEvent { text: format!("guardrail: {e}"), ..VoiceEvent::new(VoiceEventType::Error) });
+                        // Said already, but not kept.
+                        *text = crate::guardrails::functions::withheld(if let crate::Error::GuardrailTripped { rule, .. } = &e { rule } else { "" });
+                    }
                 }
             }
             let mut s = lock(&inner.state);

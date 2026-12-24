@@ -14,6 +14,7 @@ and gets another turn to put it right.
 
 from __future__ import annotations
 
+import inspect
 import json
 import re
 from collections.abc import Callable, Iterable, Sequence
@@ -309,7 +310,7 @@ class MaxCost:
 
 @dataclass
 class Custom:
-    """Your own rule. Return True, or False, or (False, "what is wrong")."""
+    """Your own rule, plain or async. Return True, or False, or (False, "what is wrong")."""
 
     fn: Callable[[CompletionContext], Any]
     name: str = "custom"
@@ -317,6 +318,14 @@ class Custom:
 
     def __call__(self, ctx: CompletionContext) -> Violation | None:
         verdict = self.fn(ctx)
+        if inspect.isawaitable(verdict):
+            return self._later(verdict)     # type: ignore[return-value]
+        return self._judge(verdict)
+
+    async def _later(self, verdict: Any) -> Violation | None:
+        return self._judge(await verdict)
+
+    def _judge(self, verdict: Any) -> Violation | None:
         detail = ""
         if isinstance(verdict, tuple):
             verdict, detail = verdict[0], str(verdict[1])

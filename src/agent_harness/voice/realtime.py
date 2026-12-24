@@ -40,6 +40,7 @@ from ..errors import (
     GuardrailTripped,
     PermissionDenied,
 )
+from ..guardrails.functions import withheld
 from ..llm_providers.base import CompletionRequest
 from ..runtime.session import Session
 from ..types import Message, RunResult, Usage, new_id
@@ -496,18 +497,21 @@ class RealtimeAgent:
             heard, said = state["heard"].strip(), state["said"].strip()
             if heard or said:
                 # What was actually said, checked now that there is text to check.
-                try:
-                    if heard:
-                        heard = harness.guardrails.check(heard, where="input",
-                                                         label="voice")
-                    if said:
-                        said = agent.content_guardrails.check(
-                            said, where="output", label=agent.name)
-                except GuardrailTripped as exc:
-                    harness.audit.record(agent.name, "guardrail", target="realtime",
-                                         decision="warn", run_id=run_id,
-                                         reason=str(exc)[:300])
-                    await out.put(VoiceEvent("error", text=f"guardrail: {exc}"))
+                async def checked(text: str, where: str) -> str:
+                    if not text:
+                        return text
+                    try:
+                        return await agent.guard_text(text, where, run_id=run_id,
+                                                      label="voice")
+                    except GuardrailTripped as exc:
+                        harness.audit.record(agent.name, "guardrail", target="realtime",
+                                             decision="warn", run_id=run_id,
+                                             reason=str(exc)[:300])
+                        await out.put(VoiceEvent("error", text=f"guardrail: {exc}"))
+                        return withheld(exc.rule)       # said already, but not kept
+
+                heard = await checked(heard, "input")
+                said = await checked(said, "output")
                 if heard:
                     self.history.append(Message.user(heard))
                 if said:

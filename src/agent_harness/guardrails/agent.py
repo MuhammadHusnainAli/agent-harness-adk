@@ -32,6 +32,7 @@ from ..errors import ConfigurationError
 from .checks import (
     Check,
     CompletionContext,
+    Custom,
     MaxCost,
     MaxSteps,
     MinLength,
@@ -47,6 +48,7 @@ from .checks import (
     as_checks,
 )
 from .engine import Guardrails
+from .functions import GuardContext, GuardOutcome, as_guards
 from .standard import (
     Grounded,
     NoInjection,
@@ -67,6 +69,8 @@ def _needs_await(check: Any) -> bool:
     A plain `async def` is one case; an object whose `__call__` is async — every
     `LLMGuard` — is the other. `iscoroutinefunction` alone misses the second.
     """
+    if isinstance(check, Custom):
+        return _needs_await(check.fn)
     if inspect.iscoroutinefunction(check):
         return True
     call = vars(type(check)).get("__call__")
@@ -83,6 +87,8 @@ class AgentGuardrails:
     def __init__(
         self,
         *checks: Any,
+        input: Any = (),
+        output: Any = (),
         require_tools: Sequence[str] = (),
         forbid_tools: Sequence[str] = (),
         allow_tools: Sequence[str] | None = None,
@@ -116,6 +122,10 @@ class AgentGuardrails:
         self.on_violation: OnViolation = on_violation
         self.max_retries = max_retries
         self.content = content
+        # Your own functions, on the text itself: what the agent is given, and
+        # what it says. See `guardrails.functions`.
+        self.input = as_guards(input, "input")
+        self.output = as_guards(output, "output")
 
         # Tool access is enforced before a call, not only judged after one.
         self.forbidden = list(forbid_tools)
@@ -174,6 +184,25 @@ class AgentGuardrails:
                            f"(permitted: {permitted})")
         return True, ""
 
+    # ---- the text itself, through your own functions -------------------------
+    async def check_text(self, text: str, ctx: GuardContext) -> GuardOutcome:
+        """Pass `text` through the `input` or `output` functions, by `ctx.where`.
+
+        Each works on what the one before returned. The first to refuse ends it,
+        unless `on_violation="warn"`: then every one is asked, and the refusals
+        are only reported.
+        """
+        outcome = GuardOutcome(text)
+        for guard in (self.input if ctx.where == "input" else self.output):
+            made = await guard(outcome.text, ctx)
+            outcome.text = made.text
+            outcome.violations += made.violations
+            outcome.broken = outcome.broken or made.broken
+            if made.violations and self.on_violation != "warn":
+                break
+        self.violations.extend(outcome.violations)
+        return outcome
+
     # ---- before the answer is accepted --------------------------------------
     @property
     def has_async_checks(self) -> bool:
@@ -186,7 +215,14 @@ class AgentGuardrails:
             raise ConfigurationError(
                 "these guardrails include a check that must be awaited (an LLM "
                 "guard, most likely) — call `await rails.check_async(ctx)`")
-        return self._collect([(c, self._safely(c, ctx)) for c in self.checks])
+        pairs = [(c, self._safely(c, ctx)) for c in self.checks]
+        for n, (check, made) in enumerate(pairs):
+            if inspect.iscoroutine(made):
+                made.close()                # never awaited, it would count as a pass
+                pairs[n] = (check, Violation(
+                    getattr(check, "name", "check"),
+                    "this check must be awaited: use `await rails.check_async(ctx)`"))
+        return self._collect(pairs)
 
     async def check_async(self, ctx: CompletionContext) -> list[Violation]:
         """Run every check, awaiting the ones that need it.
@@ -200,7 +236,13 @@ class AgentGuardrails:
         for check in self.checks:
             (awaited if _needs_await(check) else sync).append(check)
 
-        found = self._collect([(c, self._safely(c, ctx)) for c in sync])
+        pairs = [(c, self._safely(c, ctx)) for c in sync]
+        for n, (check, made) in enumerate(pairs):
+            if inspect.isawaitable(made):
+                # Async, and only known to be once it was called: a lambda
+                # around an async function.
+                pairs[n] = (check, await self._safely_async(lambda _, m=made: m, ctx))
+        found = self._collect(pairs)
         if found or not awaited:
             return found
 
@@ -242,15 +284,21 @@ class AgentGuardrails:
     def __len__(self) -> int:
         return len(self.checks)
 
+    def __bool__(self) -> bool:
+        return True         # one with only functions, or tool lists, is not nothing
+
     def __repr__(self) -> str:  # pragma: no cover - debugging affordance
-        names = ", ".join(getattr(c, "name", "check") for c in self.checks)
+        names = ", ".join([*(f"input:{g.name}" for g in self.input),
+                           *(f"output:{g.name}" for g in self.output),
+                           *(getattr(c, "name", "check") for c in self.checks)])
         return f"<AgentGuardrails {names or 'empty'} on_violation={self.on_violation}>"
 
     def report(self) -> dict[str, Any]:
         counts: dict[str, int] = {}
         for violation in self.violations:
             counts[violation.check] = counts.get(violation.check, 0) + 1
-        return {"checks": len(self.checks), "violations": counts,
+        return {"checks": len(self.checks), "input": len(self.input),
+                "output": len(self.output), "violations": counts,
                 "on_violation": self.on_violation}
 
     @classmethod

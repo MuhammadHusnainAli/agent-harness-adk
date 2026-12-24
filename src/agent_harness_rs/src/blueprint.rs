@@ -276,10 +276,10 @@ impl Blueprint {
                 let Some(held) = self.guardrails.get(set) else {
                     return Err(Error::config(format!("guardrails '{set}' are not defined; known: {}", known(self.guardrails.keys().cloned()))));
                 };
-                b = b.guardrails(crate::guardrails::AgentGuardrails::from_value(held).map_err(|err| Error::config(format!("{name}: guardrails: {err}")))?);
+                b = b.guardrails(crate::guardrails::AgentGuardrails::from_file_value(held).map_err(|err| Error::config(format!("{name}: guardrails: {err}")))?);
             }
             Some(rails) => {
-                b = b.guardrails(crate::guardrails::AgentGuardrails::from_value(rails).map_err(|err| Error::config(format!("{name}: guardrails: {err}")))?)
+                b = b.guardrails(crate::guardrails::AgentGuardrails::from_file_value(rails).map_err(|err| Error::config(format!("{name}: guardrails: {err}")))?)
             }
         }
         match &e.mode {

@@ -37,6 +37,8 @@ use super::checks::{
     RequireStructured, RequireTools, Violation,
 };
 use super::engine::{Guardrails, GuardrailsConfig};
+use super::functions::{Guard, GuardContext, GuardOutcome, no_service};
+use super::remote::HTTPGuard;
 use super::standard::{Grounded, NoInjection, NoPII, NoRepetition, NoSecrets, NotToxic};
 use crate::errors::{Error, Result};
 use crate::knowledge::kb::py_repr;
@@ -213,6 +215,27 @@ const KEYWORDS: &[&str] = &[
     "max_retries",
 ];
 
+/// The functions a file names under `input` or `output`.
+/// `services`: whether it may also give the address of one, which only a file a
+/// person wrote may do.
+fn named_guards(map: &mut serde_json::Map<String, Value>, place: &str, services: bool) -> Result<Vec<Guard>> {
+    let names = match map.remove(place) {
+        None | Some(Value::Null) => return Ok(vec![]),
+        Some(Value::Array(names)) => names,
+        Some(one) => vec![one],
+    };
+    names
+        .iter()
+        .map(|n| match n {
+            Value::String(url) if services && (url.starts_with("http://") || url.starts_with("https://")) => Ok(HTTPGuard::from_config(n)?.into()),
+            Value::Object(_) if services => Ok(HTTPGuard::from_config(n)?.into()),
+            Value::Object(_) => Err(no_service()),
+            Value::String(n) => Guard::named(n),
+            other => Err(Error::config(format!("{place} guardrails are given by name here — got {other}"))),
+        })
+        .collect()
+}
+
 /// What a completion check found, and what the agent should do about it.
 #[derive(Debug, Clone, PartialEq)]
 pub struct CheckResult {
@@ -258,13 +281,17 @@ pub struct AgentGuardrails {
     pub content: Option<Guardrails>,
     pub on_violation: OnViolation,
     pub max_retries: u32,
+    /// Your own functions on what the agent is given. See [`Guard`].
+    pub input: Vec<Guard>,
+    /// Your own functions on what it says.
+    pub output: Vec<Guard>,
     violations: Arc<Mutex<Vec<Violation>>>,
 }
 
 impl Default for AgentGuardrails {
     /// No checks, no tool limits, retry twice.
     fn default() -> Self {
-        Self { checks: vec![], forbidden: vec![], allowed: None, content: None, on_violation: OnViolation::Retry, max_retries: 2, violations: Arc::default() }
+        Self { checks: vec![], forbidden: vec![], allowed: None, content: None, on_violation: OnViolation::Retry, max_retries: 2, input: vec![], output: vec![], violations: Arc::default() }
     }
 }
 
@@ -324,6 +351,8 @@ impl AgentGuardrails {
             content: options.content.map(|c| Guardrails::new(vec![], c)),
             on_violation: options.on_violation,
             max_retries: options.max_retries,
+            input: vec![],
+            output: vec![],
             violations: Arc::default(),
         })
     }
@@ -333,11 +362,23 @@ impl AgentGuardrails {
     /// guardrails with nothing in them (Python's `from_dict` returns `None`;
     /// check [`is_empty`](Self::is_empty) and the tool lists if that matters).
     pub fn from_value(config: &Value) -> Result<Self> {
-        let map = match config {
+        Self::read(config, false)
+    }
+
+    /// The same, from a file a person wrote: `input` and `output` may also give
+    /// the address of a guard service, or a mapping with its `url`.
+    pub(crate) fn from_file_value(config: &Value) -> Result<Self> {
+        Self::read(config, true)
+    }
+
+    fn read(config: &Value, services: bool) -> Result<Self> {
+        let mut map = match config {
             Value::Null => return Ok(Self::default()),
-            Value::Object(map) => map,
+            Value::Object(map) => map.clone(),
             other => return Err(Error::config(format!("guardrails must be a mapping of settings — got {other}"))),
         };
+        let input = named_guards(&mut map, "input", services)?;
+        let output = named_guards(&mut map, "output", services)?;
         if let Some(key) = map.keys().find(|k| !KEYWORDS.contains(&k.as_str())) {
             return Err(Error::config(format!("AgentGuardrails.__init__() got an unexpected keyword argument {}", py_repr(key))));
         }
@@ -349,14 +390,56 @@ impl AgentGuardrails {
         {
             return Err(Error::config("max_retries cannot be negative"));
         }
-        let options: GuardrailOptions = serde_json::from_value(config.clone()).map_err(|e| Error::config(format!("guardrails: {e}")))?;
-        Self::from_options(vec![], options)
+        let options: GuardrailOptions = serde_json::from_value(Value::Object(map)).map_err(|e| Error::config(format!("guardrails: {e}")))?;
+        Ok(Self { input, output, ..Self::from_options(vec![], options)? })
     }
 
     /// Add a check (any [`Check`], an `Arc` of one included).
     pub fn with(mut self, check: impl Check + 'static) -> Self {
         self.checks.push(Arc::new(check));
         self
+    }
+
+    /// Pass what the agent is given through this function. They run in the order added.
+    /// A [`Guard`], an [`HTTPGuard`] or a [`GRPCGuard`](super::GRPCGuard).
+    pub fn input(mut self, guard: impl Into<Guard>) -> Self {
+        self.input.push(guard.into());
+        self
+    }
+
+    /// Pass what the agent says through this function before anyone sees it.
+    pub fn output(mut self, guard: impl Into<Guard>) -> Self {
+        self.output.push(guard.into());
+        self
+    }
+
+    /// Retry, fail or only warn when something is refused.
+    pub fn on_violation(mut self, what: OnViolation) -> Self {
+        self.on_violation = what;
+        self
+    }
+
+    // ---- the text itself, through your own functions -------------------------
+
+    /// Pass `text` through the `input` or `output` functions, by `ctx.place`.
+    ///
+    /// Each works on what the one before returned. The first to refuse ends it,
+    /// unless `on_violation` is `Warn`: then every one is asked, and the
+    /// refusals are only reported.
+    pub async fn check_text(&self, text: &str, ctx: &GuardContext) -> GuardOutcome {
+        let mut outcome = GuardOutcome { text: text.to_string(), ..Default::default() };
+        for guard in if ctx.place == "input" { &self.input } else { &self.output } {
+            let made = guard.run(outcome.text, ctx).await;
+            outcome.text = made.text;
+            outcome.broken |= made.broken;
+            let refused = !made.violations.is_empty();
+            outcome.violations.extend(made.violations);
+            if refused && self.on_violation != OnViolation::Warn {
+                break;
+            }
+        }
+        self.collect(outcome.violations.clone());
+        outcome
     }
 
     // ---- before a tool runs ------------------------------------------------
@@ -459,6 +542,8 @@ impl fmt::Debug for AgentGuardrails {
         let names: Vec<&str> = self.checks.iter().map(|c| c.name()).collect();
         f.debug_struct("AgentGuardrails")
             .field("checks", &names)
+            .field("input", &self.input)
+            .field("output", &self.output)
             .field("forbidden", &self.forbidden)
             .field("allowed", &self.allowed)
             .field("content", &self.content)

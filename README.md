@@ -2116,6 +2116,137 @@ which is usually all it needs. `on_violation` decides what happens when it does
 not: `"retry"` (the default, up to `max_retries`), `"fail"` (stop the run), or
 `"warn"` (deliver it, record the problem in `result.violations`).
 
+### Your own functions, on the input and the output
+
+Any Python function can be a guardrail. Pass it the way in, the way out, or both:
+
+```python
+import re
+from agent_harness import Agent, GuardContext
+
+def no_cards(text):
+    return re.sub(r"\b\d{16}\b", "[card]", text)        # a string: use this instead
+
+def on_topic(text):
+    if "lawsuit" in text.lower():
+        return False, "legal questions go to a person"   # refused, and why
+
+async def not_a_rival(text, ctx: GuardContext):          # async, and with the context
+    return not await names_a_rival(text, tenant=ctx.tenant_id)
+
+support = Agent("support", "Answer order questions.",
+                guardrails={"input": [no_cards, on_topic],
+                            "output": [no_cards, not_a_rival]})
+```
+
+| It returns | What happens |
+|---|---|
+| `None` or `True` | the text goes on as it is |
+| a string | that string goes on in its place |
+| `False` or `(False, "why")` | the text is refused |
+
+- **Input** functions run before anything else. What they refuse reaches no
+  model, log or session, and the run ends with `result.error`.
+- **Output** functions run on the answer before anyone sees it. A refused answer
+  goes back to the agent with the reason, up to `max_retries` times. If it is
+  still refused, `result.output` is empty and the conversation keeps
+  `[withheld by guardrail …]` in its place.
+- **Streaming** waits. With output functions the answer arrives as one `text`
+  event once it has passed, because a token already shown cannot be taken back.
+  Agents with only input functions stream as before.
+- **A broken guard refuses.** A function that raises, or returns something else,
+  never counts as a pass.
+- **By name.** Mark a function with `@guardrail` and give its name instead:
+  `guardrails={"input": ["no_cards", "no_injection"]}`. The shipped names are
+  `no_pii`, `no_secrets`, `no_injection`, `not_toxic` and `no_repetition`. Names
+  work in a sub-agent's spec and in `agents.yaml`, which also takes an import
+  path, `myapp.guards:no_cards`.
+- The functions run in order, each on what the last one returned, and the
+  harness's text rules run after them.
+
+To set the other options as well, use `AgentGuardrails(input=..., output=...,
+max_retries=1, on_violation="fail")`. `"warn"` delivers the text and lists what
+was found in `result.violations`. The checks below fit in the same lists:
+`input=[NoPII()]`. `await agent.guard_text(text, "input")` checks one text by hand.
+
+They cover the task and its attachments, and the agent's answer. What the agent
+writes between tool calls is not shown while streaming, but stays in the
+conversation as it was written. For what a tool returns, use a `post_tool` hook.
+Each sub-agent has its own. An agent that takes a conversation over mid-turn does
+not run its input functions on that turn. In realtime voice the words are already
+spoken, so a refusal only keeps them out of the history.
+
+### Your own guardrail service, over REST or gRPC
+
+If your company already runs its guardrails as a service, point the agent at it.
+Services, functions and lambdas stand in the same lists, in any order:
+
+```python
+import os
+from agent_harness import Agent, GRPCGuard, HTTPGuard
+
+pii = HTTPGuard("https://guards.internal/v1/pii", token=os.environ["GUARD_TOKEN"])
+
+toxicity = GRPCGuard("toxicity", stub.Check,            # a method of your generated stub
+                     request=lambda text, ctx: pb.CheckRequest(text=text))
+
+support = Agent("support", guardrails={
+    "input": [lambda text: text.strip(), pii],
+    "output": [pii, toxicity]})
+```
+
+`HTTPGuard` posts `{"text", "where", "agent", "run_id", "user_id", "tenant_id"}`,
+and `"task"` on the way out. It reads:
+
+| The service answers | What happens |
+|---|---|
+| `{"allowed": true}` | the text goes on as it is |
+| `{"allowed": true, "text": "…"}` | that text goes on in its place |
+| `{"allowed": false, "reason": "…"}` | the text is refused |
+
+A service that already speaks another way does not have to change. Say what to
+send and where to look:
+
+```python
+HTTPGuard("https://guards.internal/moderate",
+          request={"input": "{text}", "tenant": "{tenant_id}"},
+          refused="results.0.flagged", reason="results.0.category")
+```
+
+`replacement=` is the path of the new text, `allowed=None` is for a service that
+only rewrites, and `verdict=` takes a function of the whole answer. `request=` can
+be a function too, and so can `headers=`, for a token that expires. Pass
+`client=` an `httpx.AsyncClient` for mTLS or a proxy.
+
+In `agents.yaml`, give the address, or a mapping. Secrets are named, not written:
+
+```yaml
+guardrails:
+  strict:
+    input:
+      - no_injection
+      - https://guards.internal/v1/pii
+      - url: https://guards.internal/moderate
+        token_env: GUARD_TOKEN              # headers_env: {X-Api-Key: GUARD_KEY}
+        request: {input: "{text}"}
+        refused: results.0.flagged
+```
+
+- **When the service is down** (no connection, no answer within `timeout=5`
+  seconds, a 429 or a 5xx) the call is tried again, `retries=2` times. Then the
+  text is refused. `on_error="allow"` lets it through and logs a warning.
+- **A mistake always refuses.** A 401, a 404 or an answer without the field it
+  should have is never let through, whatever `on_error` says.
+- **What an earlier guard removed is not sent.** Put your local functions first
+  and the service only sees what they left.
+- **gRPC** works with stubs from `grpc.aio` and from plain `grpc`. The channel,
+  its TLS and its credentials are yours, and `grpcio` is not a dependency here.
+  In a file, register it and use its name: `guardrail(toxicity, name="toxicity")`.
+- **A sub-agent's spec cannot give an address**, because a model may write it.
+  Register the guard and use its name there too.
+
+`examples/27_guard_service.py` runs an agent against a small service.
+
 ### Deterministic detectors
 
 Exact where they can be, so you can leave them switched on:
@@ -2177,7 +2308,7 @@ The checks ship as objects, so you can compose them directly or write your own:
 | `RequireJSON()` / `RequireStructured()` | the output contract was not met |
 | `NoPlaceholders()` | it handed back `TODO`, `[insert x]`, `lorem ipsum` |
 | `MaxSteps(n)` / `MaxCost(usd)` | it got there, but not within budget |
-| `Custom(fn)` | your own rule — return `False` or `(False, "why")` |
+| `Custom(fn)` | your own rule on the finished run, plain or `async` — return `False` or `(False, "why")` |
 
 Sub-agents carry their own, declared in the spec so it stays serialisable:
 
@@ -3095,7 +3226,7 @@ writes, spends or sends.
 
 ## Status
 
-0.3.0. Changes are recorded in [CHANGELOG.md](CHANGELOG.md).
+0.3.1. Changes are recorded in [CHANGELOG.md](CHANGELOG.md).
 
 The same library for Rust is [`agent-harness-adk`](https://crates.io/crates/agent-harness-adk)
 on crates.io, released under the same version number. Its

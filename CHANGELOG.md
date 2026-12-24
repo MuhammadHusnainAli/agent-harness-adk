@@ -6,6 +6,53 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+## [0.3.1] — 2026-12-24
+
+### Added
+
+**Your own functions as guardrails, on the input and the output**
+- `Agent(guardrails={"input": [fn], "output": [fn]})`, or
+  `AgentGuardrails(input=, output=)`. A function takes the text, and a
+  `GuardContext` if it wants one. It returns nothing to pass, a string to
+  replace the text, or `(False, "why")` to refuse it. It may be async, and
+  shipped checks such as `NoPII()` fit in the same lists.
+- What an input function refuses reaches no model, log or session. A refused
+  answer is sent back to be put right, and withheld if it never is.
+- Functions can be given by name: `@guardrail` in Python, `guardrails::register`
+  in Rust. Names also work in sub-agent specs and blueprints, and the shipped
+  detectors have names of their own, such as `no_pii`.
+- With output functions, streaming holds the answer until it has passed.
+- `agent.guard_text(text, "input" | "output")` checks one text by hand. Batches,
+  attachments and realtime voice go through the functions too.
+- Rust: `AgentGuardrails::default().input(Guard::new(..)).output(..)`,
+  `Guard::future`, `Guard::check` and `Agent::guard_text`.
+- `examples/26_guardrails.py`.
+
+**Guardrails that live in your own service**
+- `HTTPGuard(url)` asks a REST endpoint, and `GRPCGuard(name, stub.Check,
+  request=)` a gRPC method, in the same lists as your functions. The service can
+  pass, replace or refuse a text. One that has its own JSON is described with
+  `request=`, `allowed=`, `refused=`, `reason=` and `replacement=`.
+- An outage is tried again and then refuses, or passes with `on_error="allow"`. A
+  wrong key or an answer that makes no sense always refuses.
+- `agents.yaml` takes the address, or a mapping with `url`, `token_env` and
+  `headers_env`. A sub-agent's spec may only use a registered name.
+- No new dependency: your gRPC stub or `tonic` client is passed in.
+- `examples/27_guard_service.py`.
+
+### Fixed
+- **Security:** an `async` function given to `AgentGuardrails` or `Custom` as a
+  completion check was never awaited, and always passed. It now runs.
+- **Security:** an answer the text rules blocked, such as one with a private key,
+  was still in `result.output`, the session and the checkpoints. It is now
+  withheld from all three.
+- Work cut short by a budget or an error is checked before it is handed back.
+  In Python, a budget stop whose partial answer was blocked raised out of `run()`.
+- **Security:** after a handoff, the next agent logged the task as it was before
+  the input guardrails and text rules changed it. It now gets what they passed.
+- An `AgentGuardrails` with no completion checks counted as false, so its
+  `max_retries` was ignored.
+
 ## [0.3.0] — 2026-12-23
 
 ### Added
@@ -1140,7 +1187,8 @@ The first release. Published as `agent-harness-adk`, imported as `agent_harness`
 - Typed (`py.typed`), three runtime dependencies, ~100 ms import.
 - 150 tests, green on Python 3.10 through 3.14.
 
-[Unreleased]: https://github.com/MuhammadHusnainAli/agent-harness-adk/compare/v0.3.0...HEAD
+[Unreleased]: https://github.com/MuhammadHusnainAli/agent-harness-adk/compare/v0.3.1...HEAD
+[0.3.1]: https://github.com/MuhammadHusnainAli/agent-harness-adk/compare/v0.3.0...v0.3.1
 [0.3.0]: https://github.com/MuhammadHusnainAli/agent-harness-adk/compare/v0.2.0...v0.3.0
 [0.2.0]: https://github.com/MuhammadHusnainAli/agent-harness-adk/compare/v0.1.4...v0.2.0
 [0.1.4]: https://github.com/MuhammadHusnainAli/agent-harness-adk/compare/v0.1.3...v0.1.4

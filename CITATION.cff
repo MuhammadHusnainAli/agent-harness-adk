@@ -13,8 +13,8 @@ authors:
 repository-code: "https://github.com/MuhammadHusnainAli/agent-harness-adk"
 url: "https://pypi.org/project/agent-harness-adk/"
 license: MIT
-version: "0.3.0"
-date-released: "2026-12-23"
+version: "0.3.1"
+date-released: "2026-12-24"
 keywords:
   - artificial intelligence
   - large language models
